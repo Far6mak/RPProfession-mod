@@ -1,0 +1,469 @@
+--- a/ForgeGuard/pom.xml
++++ b/ForgeGuard/pom.xml
+@@ -14,7 +14,7 @@
+         <maven.compiler.release>21</maven.compiler.release>
+         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+         <paper.version>1.21.4-R0.1-SNAPSHOT</paper.version>
+-        <rpp.version>1.7.3-shops</rpp.version>
++        <rpp.version>1.7.4-runes</rpp.version>
+     </properties>
+ 
+     <repositories>
+--- a/NPCProfessions/pom.xml
++++ b/NPCProfessions/pom.xml
+@@ -6,7 +6,7 @@
+ 
+     <groupId>com.drun</groupId>
+     <artifactId>NPCProfessions</artifactId>
+-    <version>1.3.0-shops</version>
++    <version>1.3.1-runes</version>
+     <packaging>jar</packaging>
+     <name>NPCProfessions</name>
+ 
+@@ -14,7 +14,7 @@
+         <maven.compiler.release>21</maven.compiler.release>
+         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+         <paper.version>1.21.4-R0.1-SNAPSHOT</paper.version>
+-        <rpp.version>1.7.3-shops</rpp.version>
++        <rpp.version>1.7.4-runes</rpp.version>
+     </properties>
+ 
+     <repositories>
+--- a/NPCProfessions/src/main/java/com/drun/npcprofessions/shop/Money.java
++++ b/NPCProfessions/src/main/java/com/drun/npcprofessions/shop/Money.java
+@@ -1,5 +1,6 @@
+ package com.drun.npcprofessions.shop;
+ import java.math.*;
++import com.gilles_m.rp_professions.economy.RuneCurrency;
+ public final class Money {
+     public static final long MAX_UNIT = 100_000_000_000L;
+     private Money() {}
+@@ -7,11 +8,11 @@
+         if (!text.matches("[0-9]{1,10}([.,][0-9]{1,2})?")) throw new IllegalArgumentException("Введите положительную цену, не более двух знаков после запятой.");
+         BigDecimal value = new BigDecimal(text.replace(',', '.'));
+         long cents = value.movePointRight(2).longValueExact();
+-        if (cents <= 0 || cents > MAX_UNIT) throw new IllegalArgumentException("Цена должна быть от 0.01 до 1 000 000 000.");
++        if (cents <= 0 || cents > MAX_UNIT) throw new IllegalArgumentException("Цена должна быть от 0,01 Руны до 1 000 000 000 Рун.");
+         if (fractionalDigits == 0 && cents % 100 != 0 || fractionalDigits == 1 && cents % 10 != 0)
+             throw new IllegalArgumentException("Экономика не поддерживает такую точность цены.");
+         return cents;
+     }
+     public static double amount(long cents) { if(cents < 0) throw new IllegalArgumentException(); return BigDecimal.valueOf(cents,2).doubleValue(); }
+-    public static String text(long cents) { return BigDecimal.valueOf(cents,2).toPlainString(); }
++    public static String text(long cents) { return RuneCurrency.cents(cents); }
+ }
+--- a/README.md
++++ b/README.md
+@@ -1,3 +1,7 @@
++# Последнее обновление: баланс и Руны
++
++Инструкция актуальной сборки: UPDATE_RUNES_RU.md. Проверки: TEST_RUNES_RU.md. Предыдущая документация ниже относится к предыдущим этапам.
++
+ # RPP — NPC Shops / Paper 1.21.4
+ 
+ Текущая версия: RPProfessions 1.7.3-shops + NPCProfessions 1.3.0-shops; ForgeGuard 1.2.1-fixed без изменений.
+--- a/RPProfessions-1.7.0/pom.xml
++++ b/RPProfessions-1.7.0/pom.xml
+@@ -6,7 +6,7 @@
+ 
+   <groupId>com.gilles_m</groupId>
+   <artifactId>rp-professions</artifactId>
+-  <version>1.7.3-shops</version>
++  <version>1.7.4-runes</version>
+   <packaging>pom</packaging>
+ 
+   <name>RPProfessions</name>
+--- a/RPProfessions-1.7.0/rp-professions-core/pom.xml
++++ b/RPProfessions-1.7.0/rp-professions-core/pom.xml
+@@ -6,7 +6,7 @@
+     <parent>
+         <groupId>com.gilles_m</groupId>
+         <artifactId>rp-professions</artifactId>
+-        <version>1.7.3-shops</version>
++        <version>1.7.4-runes</version>
+     </parent>
+     <artifactId>rp-professions-core</artifactId>
+ 
+@@ -33,6 +33,7 @@
+     </properties>
+ 
+     <repositories>
++        <repository><id>modrinth</id><url>https://api.modrinth.com/maven</url></repository>
+         <!-- Oraxen repo -->
+         <repository>
+             <id>oraxen</id>
+@@ -86,6 +87,7 @@
+     </repositories>
+ 
+     <dependencies>
++        <dependency><groupId>maven.modrinth</groupId><artifactId>vault-2.0-economy-plugins</artifactId><version>nEmMQYJq</version><scope>provided</scope></dependency>
+         <dependency>
+             <groupId>org.spigotmc</groupId>
+             <artifactId>spigot-api</artifactId>
+--- a/RPProfessions-1.7.0/rp-professions-core/src/main/java/com/gilles_m/rp_professions/economy/RuneCurrency.java
++++ b/RPProfessions-1.7.0/rp-professions-core/src/main/java/com/gilles_m/rp_professions/economy/RuneCurrency.java
+@@ -0,0 +1,30 @@
++package com.gilles_m.rp_professions.economy;
++
++import java.math.BigDecimal;
++import java.math.RoundingMode;
++
++/** Display only: never changes account IDs, stored amounts or the Economy provider. */
++public final class RuneCurrency {
++    private RuneCurrency() {}
++    public static String format(double amount) {
++        if (!Double.isFinite(amount)) throw new IllegalArgumentException("Non-finite balance");
++        return format(BigDecimal.valueOf(amount));
++    }
++    public static String cents(long cents) { return format(BigDecimal.valueOf(cents, 2)); }
++    public static String format(BigDecimal amount) {
++        BigDecimal value = amount.setScale(2, RoundingMode.HALF_UP).stripTrailingZeros();
++        String word;
++        if (value.scale() > 0) word = "Руны"; // дробные: родительный единственного числа
++        else {
++            int last = value.abs().toBigIntegerExact().mod(java.math.BigInteger.valueOf(100)).intValue();
++            word = last >= 11 && last <= 14 ? "Рун" : switch (last % 10) {
++                case 1 -> "Руна";
++                case 2, 3, 4 -> "Руны";
++                default -> "Рун";
++            };
++        }
++        String[] parts = value.toPlainString().split("\\.", 2);
++        String integer = parts[0].replaceAll("(?<=\\d)(?=(\\d{3})+$)", " ");
++        return integer + (parts.length == 2 ? "," + parts[1] : "") + " " + word;
++    }
++}
+--- a/RPProfessions-1.7.0/rp-professions-core/src/main/java/com/gilles_m/rp_professions/scoreboard/ProfessionSidebar.java
++++ b/RPProfessions-1.7.0/rp-professions-core/src/main/java/com/gilles_m/rp_professions/scoreboard/ProfessionSidebar.java
+@@ -13,12 +13,13 @@
+ import java.io.File;
+ import java.util.*;
+ 
+-/** A small six-line native SIDEBAR. Never recreates the board each refresh. */
++/** A compact six-line native SIDEBAR with a read-only Vault balance. Never recreates the board each refresh. */
+ public final class ProfessionSidebar implements Listener {
+     private final RPProfessions plugin;
+     private final Map<UUID, Session> sessions = new HashMap<>();
+     private BukkitTask task;
+     private boolean respectOthers;
++    private boolean showBalance;
+     private int segments;
+     private String title;
+ 
+@@ -27,7 +28,8 @@
+     public void start() {
+         var config = YamlConfiguration.loadConfiguration(new File(plugin.getDataFolder(), "scoreboard.yml"));
+         if(!config.getBoolean("enabled", true)) return;
+-        respectOthers = config.getBoolean("respect-other-scoreboards", true);
++        respectOthers = config.getBoolean("respect-other-scoreboards", false);
++        showBalance = config.getBoolean("show-balance", true);
+         segments = Math.max(1, Math.min(20, config.getInt("bar-segments", 10)));
+         title = color(config.getString("title", "&6&lПРОФЕССИИ"));
+         long interval = Math.max(5, Math.min(200, config.getLong("refresh-ticks", 20)));
+@@ -77,6 +79,12 @@
+                 players.getProfessionLevel(player), players.getMaximumProfessionLevel(p),
+                 players.getProfessionProgress(player), plugin.getCraftsPerLevel(), segments))
+                 .orElseGet(() -> SidebarText.lines(player.getName(), null, 1, 1, 0, plugin.getCraftsPerLevel(), segments));
++        if (showBalance) {
++            String balance;
++            try { balance = SidebarBalance.text(player); }
++            catch (LinkageError unavailable) { balance = "—"; }
++            lines = SidebarText.withBalance(lines, balance);
++        }
+         session.render(lines);
+     }
+ 
+--- a/RPProfessions-1.7.0/rp-professions-core/src/main/java/com/gilles_m/rp_professions/scoreboard/SidebarBalance.java
++++ b/RPProfessions-1.7.0/rp-professions-core/src/main/java/com/gilles_m/rp_professions/scoreboard/SidebarBalance.java
+@@ -0,0 +1,21 @@
++package com.gilles_m.rp_professions.scoreboard;
++
++import com.gilles_m.rp_professions.economy.RuneCurrency;
++import net.milkbowl.vault.economy.Economy;
++import org.bukkit.Bukkit;
++import org.bukkit.OfflinePlayer;
++
++/** Read-only default Vault account; called on the server thread, no cached provider. */
++public final class SidebarBalance {
++    private SidebarBalance() {}
++    public static String text(OfflinePlayer player) {
++        try {
++            if (!Bukkit.getPluginManager().isPluginEnabled("Vault")) return "—";
++            Economy economy = Bukkit.getServicesManager().load(Economy.class);
++            if (economy == null || !economy.isEnabled()) return "—";
++            return RuneCurrency.format(economy.getBalance(player));
++        } catch (RuntimeException | LinkageError unavailable) {
++            return "—"; // Never present an unavailable account as a zero balance.
++        }
++    }
++}
+--- a/RPProfessions-1.7.0/rp-professions-core/src/main/java/com/gilles_m/rp_professions/scoreboard/SidebarText.java
++++ b/RPProfessions-1.7.0/rp-professions-core/src/main/java/com/gilles_m/rp_professions/scoreboard/SidebarText.java
+@@ -6,6 +6,12 @@
+ /** Pure text rendering, shared with regression tests. */
+ public final class SidebarText {
+     private SidebarText() {}
++    /** Replace the old spacer, keeping the existing compact six-line layout. */
++    public static List<String> withBalance(List<String> lines, String balance) {
++        var result = new java.util.ArrayList<>(lines);
++        result.set(3, "&7Баланс: &e" + balance);
++        return List.copyOf(result);
++    }
+     public static List<String> lines(String name, String profession, int level, int maximum,
+                                      int points, int required, int segments) {
+         if(profession == null) return List.of(
+--- a/RPProfessions-1.7.0/rp-professions-dist/pom.xml
++++ b/RPProfessions-1.7.0/rp-professions-dist/pom.xml
+@@ -6,10 +6,10 @@
+     <parent>
+         <groupId>com.gilles_m</groupId>
+         <artifactId>rp-professions</artifactId>
+-        <version>1.7.3-shops</version>
++        <version>1.7.4-runes</version>
+     </parent>
+     <artifactId>rp-professions-dist</artifactId>
+-    <version>1.7.3-shops</version>
++    <version>1.7.4-runes</version>
+     <packaging>jar</packaging>
+     <name>RPProfessions</name>
+ 
+--- a/RPProfessions-1.7.0/rp-professions-dist/src/main/resources/defaults/scoreboard.yml
++++ b/RPProfessions-1.7.0/rp-professions-dist/src/main/resources/defaults/scoreboard.yml
+@@ -6,3 +6,6 @@
+ # true — не вытеснять чужую панель; false — показывать панель RPP.
+ # Сохранено false по проверенной настройке вашего сервера.
+ respect-other-scoreboards: false
++
++# Баланс основного счёта Vault. Работает и со старым конфигом без этой строки.
++show-balance: true
+--- a/RPProfessions-1.7.0/rp-professions-dist/src/main/resources/plugin.yml
++++ b/RPProfessions-1.7.0/rp-professions-dist/src/main/resources/plugin.yml
+@@ -3,6 +3,7 @@
+ main: ${main-class}
+ api-version: 1.17
+ softdepend:
++- Vault
+ - MMOItems
+ - MythicMobs
+ - ItemsAdder
+--- a/RPProfessions-1.7.0/rp-professions-v1_18_r1/pom.xml
++++ b/RPProfessions-1.7.0/rp-professions-v1_18_r1/pom.xml
+@@ -6,7 +6,7 @@
+     <parent>
+         <groupId>com.gilles_m</groupId>
+         <artifactId>rp-professions</artifactId>
+-        <version>1.7.3-shops</version>
++        <version>1.7.4-runes</version>
+     </parent>
+     <artifactId>rp-professions-v1_18_r1</artifactId>
+ 
+--- a/RPProfessions-1.7.0/rp-professions-v1_21_r1/pom.xml
++++ b/RPProfessions-1.7.0/rp-professions-v1_21_r1/pom.xml
+@@ -6,7 +6,7 @@
+     <parent>
+         <groupId>com.gilles_m</groupId>
+         <artifactId>rp-professions</artifactId>
+-        <version>1.7.3-shops</version>
++        <version>1.7.4-runes</version>
+     </parent>
+     <artifactId>rp-professions-v1_21_r1</artifactId>
+ 
+--- a/TEST_RUNES_RU.md
++++ b/TEST_RUNES_RU.md
+@@ -0,0 +1,21 @@
++# Проверки обновления Руны
++
++Полная команда воспроизводимой сборки (JDK 21):
++
++```bash
++JAVA_HOME=/path/to/jdk21 python build_patch.py
++```
++
++Лог: reports/runes-build.log.
++
++В дополнение к прежним тестам профессий/защиты/складов/транзакций:
++- Проверены окончания для каждого целого от 0 до 2000, исключения 11–14, большие числа, дроби, округление, отрицательный баланс, NaN/Infinity, разделители тысяч и отсутствие $.
++- Проверено общее форматирование цен магазинов и баланса; Money.parse и денежные суммы не менялись.
++- Проверена замена только пустой строки во всех состояниях профессии и сохранение шести строк панели.
++- Проверено чтение основного OfflinePlayer-счёта через Economy, обновление провайдера/баланса, нулевой баланс, отсутствие/отключение провайдера, исключения, API linkage errors.
++- Отдельный classloader блокирует все классы Vault API и проверяет безопасный результат без них.
++- Проверены show-balance в конфиге и optional Vault в plugin.yml.
++
++Это автономные тесты с mock-объектами Bukkit/Economy и реальной SQLite для складов. Полноценный сервер Paper с клиентом Minecraft здесь не запускался. Финальная проверка установки и отображения нужна на сервере пользователя.
++
++Итог: 132 Java-теста и 21 тест конфигураций прошли, ошибок нет.
+--- a/UPDATE_RUNES_RU.md
++++ b/UPDATE_RUNES_RU.md
+@@ -0,0 +1,45 @@
++# Баланс в скорборде и валюта «Руны» — Paper 1.21.4 / Java 21
++
++## Что изменено
++
++- RPProfessions 1.7.4-runes: прежняя пустая строка скорборда заменена на баланс основного счёта Vault. Шесть строк панели сохранены: ник, профессия, уровень, баланс, прогресс, полоса прогресса.
++- Обновление раз в секунду по существующему refresh-ticks. Баланс виден без выбранной профессии и на максимальном уровне.
++- NPCProfessions 1.3.1-runes: цены в меню, сообщения об установленной цене, успешной покупке и денежные итоги в административном журнале используют тот же формат.
++- Склонение: 0 Рун; 1 Руна; 2–4 Руны; 5–20 Рун; 21 Руна; 22 Руны; 25 Рун; 111 Рун; 121 Руна.
++- Дробные значения: 0,01 Руны; 1,5 Руны; 25,75 Руны. Группировка тысяч пробелами, без долларов; до двух знаков после запятой, без лишних нулей. Для баланса округление отображения HALF_UP, сами деньги не округляются и не изменяются.
++- Данные берутся из существующего Economy-провайдера, отдельная экономика не создаётся. Переименование касается отображения, а не идентификаторов валюты или хранимых сумм.
++- Если Vault/провайдер отключён, отсутствует или возвращает ошибку/NaN, показано «Баланс: —», а не ложный ноль. Остальные строки сохраняются.
++- Прежние профессии, опыт, рецепты, склады, владельцы магазинов и правила торговли не изменены. ForgeGuard не менялся.
++
++## Установка на существующий сервер
++
++1. Полностью остановить сервер и сделать резервную копию plugins/RPProfessions, plugins/NPCProfessions и папки экономики Vault.
++2. Удалить ТОЛЬКО старые JAR RPProfessions и NPCProfessions из plugins. Папки данных не удалять; shops.db, файлы игроков и cooldown не заменять.
++3. Установить из этого архива:
++   - plugins/RPProfessions-1.7.4-runes.jar
++   - plugins/NPCProfessions-1.3.1-runes.jar
++4. Оставить прежние Vault 2.1.1, Citizens, LuckPerms и ForgeGuard. Оригинальный отдельный Vault.jar рядом с Vault2 не устанавливать.
++5. Запустить сервер обычным запуском, НЕ /reload и НЕ PlugMan.
++
++Существующий scoreboard.yml сохраняется. Новый параметр `show-balance` по умолчанию true, даже если его нет в старом конфиге. При желании добавить:
++
++```yaml
++show-balance: true
++```
++
++Оставить ранее проверенное `respect-other-scoreboards: false`. Для отключения только денежной строки поставить `show-balance: false`: вернётся прежняя пустая строка. Файл в config-reference — справочный, не нужно заменять им рабочую конфигурацию.
++
++## Проверка в игре
++
++- Убедиться, что в логе включены RPProfessions 1.7.4-runes и NPCProfessions 1.3.1-runes.
++- Зайти с профессией и без неё: панель содержит строку «Баланс» и прежний прогресс.
++- Сверить сумму с /bal. В тестовой среде можно изменить баланс штатной командой экономики и убедиться, что панель обновилась примерно за секунду (при refresh-ticks: 20).
++- Проверить суммы 1, 2, 5, 11, 21, 22, 25, 111 и дробную 1,25. Для прямой установки на ТЕСТОВЫЙ аккаунт из консоли Vault2: `eco set НИК 21`. На реальных счетах не использовать без необходимости.
++- Проверить установку цены в NPC-магазине и покупку другим игроком: цена и сообщение о покупке в Рунах, баланс покупателя и продавца изменился на прежнюю сумму. Сверить /bal и скорборд после сделки.
++- Если панель вообще не появилась, проверить enabled: true и respect-other-scoreboards: false; новая денежная строка не меняет это правило.
++
++## Границы изменения
++
++Изменены только RPP и его NPC-модуль. Их форматирование не меняет сообщения, GUI, банковские меню, купюры, /bal и /pay внутри стороннего Vault2, а также таблички AdvancedRegionMarket. У каждого плагина свои сообщения и формат валюты. Для аккуратного переименования там нужны фактические файлы его настроек/перевода; они не приложены к этому обновлению и не перезаписываются. Статический суффикс в чужом конфиге сам по себе не обеспечивает русское склонение по числу.
++
++Vault2 и AdvancedRegionMarket не модифицированы и не вложены в архив. Сборка не конвертирует деньги и не сбрасывает баланс.
+--- a/build-support/assemble.py
++++ b/build-support/assemble.py
+@@ -14,21 +14,21 @@
+  for p in classes.rglob('*.class'):
+   name=p.relative_to(classes).as_posix()
+   if name.startswith(('com/gilles_m/','com/github/spigot_gillesm/')):entries[name]=p.read_bytes()
+- entries['plugin.yml']=(ROOT/'RPProfessions-1.7.0/rp-professions-dist/src/main/resources/plugin.yml').read_text().replace('${project.name}','RPProfessions').replace('${project.version}','1.7.3-shops').replace('${main-class}','com.gilles_m.rp_professions.RPProfessions').encode()
++ entries['plugin.yml']=(ROOT/'RPProfessions-1.7.0/rp-professions-dist/src/main/resources/plugin.yml').read_text().replace('${project.name}','RPProfessions').replace('${project.version}','1.7.4-runes').replace('${main-class}','com.gilles_m.rp_professions.RPProfessions').encode()
+  resources=ROOT/'RPProfessions-1.7.0/rp-professions-dist/src/main/resources'
+  for p in (resources/'defaults').rglob('*'):
+   if p.is_file():entries[p.relative_to(resources).as_posix()]=p.read_bytes()
+  for name,data in list(entries.items()):
+   if name.startswith('META-INF/maven/com.gilles_m/') and name.endswith(('pom.xml','pom.properties')):
+-   entries[name]=data.replace(b'<version>1.7.0</version>',b'<version>1.7.3-shops</version>').replace(b'version=1.7.0',b'version=1.7.3-shops')
++   entries[name]=data.replace(b'<version>1.7.0</version>',b'<version>1.7.4-runes</version>').replace(b'version=1.7.0',b'version=1.7.4-runes')
+  def save(name,items):
+   with zipfile.ZipFile(output/name,'w',zipfile.ZIP_DEFLATED,compresslevel=9) as z:
+    for k,v in sorted(items.items()):
+     info=zipfile.ZipInfo(k,(2026,11,3,0,0,0));info.compress_type=zipfile.ZIP_DEFLATED;z.writestr(info,v)
+   print(name,(output/name).stat().st_size,'bytes')
+- save('RPProfessions-1.7.3-shops.jar',entries)
++ save('RPProfessions-1.7.4-runes.jar',entries)
+  for plugin,package in [('ForgeGuard','forgeguard'),('NPCProfessions','npcprofessions')]:
+-  version='1.3.0-shops' if plugin=='NPCProfessions' else '1.2.1-fixed'
++  version='1.3.1-runes' if plugin=='NPCProfessions' else '1.2.1-fixed'
+   items={p.relative_to(classes).as_posix():p.read_bytes() for p in (classes/f'com/drun/{package}').rglob('*.class')}
+   if plugin=='NPCProfessions':
+    with zipfile.ZipFile(ROOT/'.build/deps/sqlite-jdbc.jar') as sqlite:
+--- a/build-support/paper-sources.txt
++++ b/build-support/paper-sources.txt
+@@ -29,3 +29,5 @@
+ NPCProfessions/src/main/java/com/drun/npcprofessions/shop/ItemStorage.java
+ NPCProfessions/src/main/java/com/drun/npcprofessions/shop/ShopView.java
+ NPCProfessions/src/main/java/com/drun/npcprofessions/shop/ShopManager.java
++RPProfessions-1.7.0/rp-professions-core/src/main/java/com/gilles_m/rp_professions/economy/RuneCurrency.java
++RPProfessions-1.7.0/rp-professions-core/src/main/java/com/gilles_m/rp_professions/scoreboard/SidebarBalance.java
+--- a/server-configs/RPProfessions/scoreboard.yml
++++ b/server-configs/RPProfessions/scoreboard.yml
+@@ -6,3 +6,6 @@
+ # true — не вытеснять чужую панель; false — показывать панель RPP.
+ # Сохранено false по проверенной настройке вашего сервера.
+ respect-other-scoreboards: false
++
++# Баланс основного счёта Vault. Работает и со старым конфигом без этой строки.
++show-balance: true
+--- a/tests/RuneCurrencyTest.java
++++ b/tests/RuneCurrencyTest.java
+@@ -0,0 +1,27 @@
++import com.gilles_m.rp_professions.economy.RuneCurrency;
++import com.gilles_m.rp_professions.scoreboard.SidebarText;
++import com.drun.npcprofessions.shop.Money;
++import java.math.BigDecimal;
++import org.junit.jupiter.api.Test;
++import static org.junit.jupiter.api.Assertions.*;
++public class RuneCurrencyTest {
++    @Test void allIntegerEndings() {
++        String[] expected={"Рун","Руна","Руны","Руны","Руны","Рун","Рун","Рун","Рун","Рун"};
++        for(int n=0;n<=2000;n++) {
++            int last=n%100;String word=last>=11&&last<=14?"Рун":expected[n%10];
++            assertTrue(RuneCurrency.format(n).endsWith(" "+word),"amount="+n);
++        }
++    }
++    @Test void requestedExamples(){assertEquals("1 Руна",RuneCurrency.format(1));assertEquals("2 Руны",RuneCurrency.format(2));assertEquals("3 Руны",RuneCurrency.format(3));assertEquals("4 Руны",RuneCurrency.format(4));assertEquals("5 Рун",RuneCurrency.format(5));}
++    @Test void teenExceptions(){for(int n:new int[]{11,12,13,14,111,112,113,114})assertTrue(RuneCurrency.format(n).endsWith(" Рун"));}
++    @Test void largerNumbers(){assertEquals("21 Руна",RuneCurrency.format(21));assertEquals("102 Руны",RuneCurrency.format(102));assertEquals("1 000 000 001 Руна",RuneCurrency.format(1000000001d));}
++    @Test void fractionalAmounts(){assertEquals("1,5 Руны",RuneCurrency.format(1.50));assertEquals("0,01 Руны",RuneCurrency.cents(1));assertEquals("5,25 Руны",RuneCurrency.cents(525));}
++    @Test void insignificantZerosDoNotCauseFractionalDeclension(){assertEquals("1 Руна",RuneCurrency.format(new BigDecimal("1.00")));assertEquals("5 Рун",RuneCurrency.cents(500));}
++    @Test void roundingCarriesToNextWhole(){assertEquals("21 Руна",RuneCurrency.format(new BigDecimal("20.999")));assertEquals("1,01 Руны",RuneCurrency.format(new BigDecimal("1.005")));}
++    @Test void nonFiniteRejected(){for(double n:new double[]{Double.NaN,Double.POSITIVE_INFINITY,Double.NEGATIVE_INFINITY})assertThrows(IllegalArgumentException.class,()->RuneCurrency.format(n));}
++    @Test void negativeBalancePreserved(){assertEquals("-21 Руна",RuneCurrency.format(-21));assertEquals("-1 234 Руны",RuneCurrency.format(-1234));}
++    @Test void noSymbolsAndCorrectGrouping(){String s=RuneCurrency.format(1234567.89);assertEquals("1 234 567,89 Руны",s);assertFalse(s.contains("$"));}
++    @Test void shopPricesUseSameFormatter(){assertEquals("21 Руна",Money.text(2100));assertEquals("22 Руны",Money.text(2200));assertEquals("25 Рун",Money.text(2500));assertEquals("1,25 Руны",Money.text(125));assertEquals(125,Money.parse("1,25",2));}
++    @Test void balanceReplacesSpacerInEveryProfessionState(){for(String profession:new String[]{null,"Кузнец"})for(int level:new int[]{1,5}){var old=SidebarText.lines("Steve",profession,level,5,4,10,10);var lines=SidebarText.withBalance(old,"21 Руна");assertEquals(6,lines.size());assertEquals("&7Баланс: &e21 Руна",lines.get(3));assertEquals(" ",old.get(3));for(int i:new int[]{0,1,2,4,5})assertEquals(old.get(i),lines.get(i));}}
++    @Test void unavailableDoesNotBecomeZero(){var lines=SidebarText.withBalance(SidebarText.lines("Steve",null,1,1,0,10,10),"—");assertEquals("&7Баланс: &e—",lines.get(3));}
++}
+--- a/tests/SidebarBalanceTest.java
++++ b/tests/SidebarBalanceTest.java
+@@ -0,0 +1,40 @@
++import com.gilles_m.rp_professions.scoreboard.SidebarBalance;
++import net.milkbowl.vault.economy.Economy;
++import org.bukkit.*;
++import org.bukkit.plugin.*;
++import org.junit.jupiter.api.*;
++import org.mockito.MockedStatic;
++import static org.mockito.Mockito.*;
++import static org.junit.jupiter.api.Assertions.*;
++public class SidebarBalanceTest {
++    MockedStatic<Bukkit> bukkit;PluginManager plugins;ServicesManager services;OfflinePlayer player;Economy economy;
++    @BeforeEach void setup(){plugins=mock(PluginManager.class);services=mock(ServicesManager.class);player=mock(OfflinePlayer.class);economy=mock(Economy.class);bukkit=mockStatic(Bukkit.class);bukkit.when(Bukkit::getPluginManager).thenReturn(plugins);bukkit.when(Bukkit::getServicesManager).thenReturn(services);when(plugins.isPluginEnabled("Vault")).thenReturn(true);when(services.load(Economy.class)).thenReturn(economy);when(economy.isEnabled()).thenReturn(true);}
++    @AfterEach void close(){bukkit.close();}
++    @Test void readsActualDefaultOfflineAccount(){when(economy.getBalance(player)).thenReturn(122d);assertEquals("122 Руны",SidebarBalance.text(player));verify(economy).getBalance(player);verify(economy,never()).depositPlayer(any(OfflinePlayer.class),anyDouble());verify(economy,never()).withdrawPlayer(any(OfflinePlayer.class),anyDouble());}
++    @Test void missingVaultDoesNotQueryServices(){when(plugins.isPluginEnabled("Vault")).thenReturn(false);assertEquals("—",SidebarBalance.text(player));verifyNoInteractions(services);}
++    @Test void absentProviderShowsDash(){when(services.load(Economy.class)).thenReturn(null);assertEquals("—",SidebarBalance.text(player));}
++    @Test void disabledProviderShowsDash(){when(economy.isEnabled()).thenReturn(false);assertEquals("—",SidebarBalance.text(player));verify(economy,never()).getBalance(player);}
++    @Test void zeroBalanceIsRealZero(){assertEquals("0 Рун",SidebarBalance.text(player));}
++    @Test void providerFailureShowsDash(){when(economy.getBalance(player)).thenThrow(new IllegalStateException("db"));assertEquals("—",SidebarBalance.text(player));}
++    @Test void nonFiniteShowsDash(){when(economy.getBalance(player)).thenReturn(Double.NaN);assertEquals("—",SidebarBalance.text(player));}
++    @Test void providerAndBalanceRefreshWithoutRestart(){when(economy.getBalance(player)).thenReturn(1d,5d);assertEquals("1 Руна",SidebarBalance.text(player));assertEquals("5 Рун",SidebarBalance.text(player));Economy replacement=mock(Economy.class);when(replacement.isEnabled()).thenReturn(true);when(replacement.getBalance(player)).thenReturn(21d);when(services.load(Economy.class)).thenReturn(replacement);assertEquals("21 Руна",SidebarBalance.text(player));}
++    @Test void apiLinkageFailureIsContained(){when(services.load(Economy.class)).thenThrow(new NoClassDefFoundError("Vault API"));assertEquals("—",SidebarBalance.text(player));}
++    @Test void worksWhenVaultApiClassesAreActuallyAbsent() throws Exception {
++        java.net.URL source=SidebarBalance.class.getProtectionDomain().getCodeSource().getLocation();
++        try(var loader=new java.net.URLClassLoader(new java.net.URL[]{source},SidebarBalance.class.getClassLoader()) {
++            @Override protected Class<?> loadClass(String name,boolean resolve) throws ClassNotFoundException {
++                if(name.startsWith("net.milkbowl.vault."))throw new ClassNotFoundException("Vault intentionally absent");
++                if(name.equals("com.gilles_m.rp_professions.scoreboard.SidebarBalance")) {
++                    Class<?> type=findLoadedClass(name);if(type==null)type=findClass(name);if(resolve)resolveClass(type);return type;
++                }
++                return super.loadClass(name,resolve);
++            }
++        }) {
++            var method=loader.loadClass("com.gilles_m.rp_professions.scoreboard.SidebarBalance").getMethod("text",OfflinePlayer.class);
++            when(plugins.isPluginEnabled("Vault")).thenReturn(false);
++            assertEquals("—",method.invoke(null,player));
++            when(plugins.isPluginEnabled("Vault")).thenReturn(true);
++            assertEquals("—",method.invoke(null,player));
++        }
++    }
++}
+--- a/tests/test_configs.py
++++ b/tests/test_configs.py
+@@ -51,4 +51,6 @@
+  def test_sidebar_is_enabled_and_compact(self):
+   self.assertIs(self.docs['scoreboard.yml']['enabled'],True);self.assertEqual(self.docs['scoreboard.yml']['bar-segments'],10)
+  def test_sidebar_takes_sidebar_as_requested(self):self.assertIs(self.docs['scoreboard.yml']['respect-other-scoreboards'],False)
++ def test_balance_enabled_in_defaults(self):self.assertIs(self.docs['scoreboard.yml']['show-balance'],True)
++ def test_core_declares_optional_vault(self):self.assertIn('Vault',yaml.safe_load((ROOT/'RPProfessions-1.7.0/rp-professions-dist/src/main/resources/plugin.yml').read_text())['softdepend'])
+ if __name__=='__main__': unittest.main(verbosity=2)

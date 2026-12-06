@@ -1,0 +1,1213 @@
+--- a/ForgeGuard/pom.xml
++++ b/ForgeGuard/pom.xml
+@@ -14,7 +14,7 @@
+         <maven.compiler.release>21</maven.compiler.release>
+         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+         <paper.version>1.21.4-R0.1-SNAPSHOT</paper.version>
+-        <rpp.version>1.7.2-sidebar</rpp.version>
++        <rpp.version>1.7.3-shops</rpp.version>
+     </properties>
+ 
+     <repositories>
+--- a/NPCProfessions/pom.xml
++++ b/NPCProfessions/pom.xml
+@@ -6,7 +6,7 @@
+ 
+     <groupId>com.drun</groupId>
+     <artifactId>NPCProfessions</artifactId>
+-    <version>1.2.1-fixed</version>
++    <version>1.3.0-shops</version>
+     <packaging>jar</packaging>
+     <name>NPCProfessions</name>
+ 
+@@ -14,10 +14,11 @@
+         <maven.compiler.release>21</maven.compiler.release>
+         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+         <paper.version>1.21.4-R0.1-SNAPSHOT</paper.version>
+-        <rpp.version>1.7.2-sidebar</rpp.version>
++        <rpp.version>1.7.3-shops</rpp.version>
+     </properties>
+ 
+     <repositories>
++        <repository><id>modrinth</id><url>https://api.modrinth.com/maven</url></repository>
+         <repository>
+             <id>papermc</id>
+             <url>https://repo.papermc.io/repository/maven-public/</url>
+@@ -29,6 +30,8 @@
+     </repositories>
+ 
+     <dependencies>
++        <dependency><groupId>maven.modrinth</groupId><artifactId>vault-2.0-economy-plugins</artifactId><version>nEmMQYJq</version><scope>provided</scope></dependency>
++        <dependency><groupId>org.xerial</groupId><artifactId>sqlite-jdbc</artifactId><version>3.46.1.3</version></dependency>
+         <dependency>
+             <groupId>io.papermc.paper</groupId>
+             <artifactId>paper-api</artifactId>
+@@ -69,6 +72,13 @@
+             </resource>
+         </resources>
+         <plugins>
++            <plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-shade-plugin</artifactId><version>3.6.0</version>
++            <executions><execution><phase>package</phase><goals><goal>shade</goal></goals><configuration>
++              <createDependencyReducedPom>false</createDependencyReducedPom>
++              <artifactSet><includes><include>org.xerial:sqlite-jdbc</include></includes></artifactSet>
++              <filters><filter><artifact>*:*</artifact><excludes><exclude>META-INF/*.SF</exclude><exclude>META-INF/*.RSA</exclude><exclude>META-INF/*.DSA</exclude></excludes></filter></filters>
++              <transformers><transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/></transformers>
++            </configuration></execution></executions></plugin>
+             <plugin>
+                 <groupId>org.apache.maven.plugins</groupId>
+                 <artifactId>maven-compiler-plugin</artifactId>
+--- a/NPCProfessions/src/main/java/com/drun/npcprofessions/NPCProfessionsPlugin.java
++++ b/NPCProfessions/src/main/java/com/drun/npcprofessions/NPCProfessionsPlugin.java
+@@ -44,7 +44,9 @@
+ 
+ 	private final Map<UUID, PendingResignation> pendingResignations = new ConcurrentHashMap<>();
+ 
+-	private String confirmWord;
++	private com.drun.npcprofessions.shop.ShopManager shops;
++    public com.drun.npcprofessions.shop.ShopManager getShops(){return shops;}
++    private String confirmWord;
+ 	private long confirmTimeoutMillis;
+ 	private long cooldownMillis;
+ 
+@@ -57,6 +59,8 @@
+ 
+ 		loadCooldowns();
+ 		loadPluginConfig();
++        try { shops=new com.drun.npcprofessions.shop.ShopManager(this); }
++        catch(Exception|LinkageError e){getLogger().severe("Shop startup failed; disabling NPCProfessions: "+e);getServer().getPluginManager().disablePlugin(this);return;}
+ 
+ 		getServer().getPluginManager().registerEvents(this, this);
+ 
+@@ -82,6 +86,7 @@
+ 	public void onDisable() {
+ 		saveCooldowns();
+ 		this.pendingResignations.clear();
++        if(shops!=null)try{shops.close();}catch(Exception e){getLogger().severe("Shop close: "+e);}
+ 	}
+ 
+ 	/*
+@@ -114,6 +119,8 @@
+ 
+ 		this.confirmTimeoutMillis =
+ 				Math.max(1, Math.min(300, getConfig().getLong("confirm-timeout-seconds", 20))) * 1000L;
++
++		if(shops!=null) shops.reload();
+ 
+ 		this.cooldownMillis =
+ 				Math.max(0, Math.min(36500, getConfig().getLong("resign-cooldown-days", 7)))
+@@ -222,15 +229,14 @@
+ 		final String npcName = ChatColor.stripColor(event.getNPC().getName()).trim()
+ 				.toLowerCase(Locale.ROOT);
+ 
+-		if (!this.npcProfessions.containsKey(npcName)) {
+-			return;
+-		}
+-
+-		final String professionId = this.npcProfessions.get(npcName);
++        final String professionId = shops.profession(event.getNPC().getId(),this.npcProfessions.get(npcName));
++        if(professionId==null||professionId.isBlank())return;
++        final String npcId=event.getNPC().getUniqueId().toString();
++        try{shops.prepare(npcId,professionId);}catch(Exception e){event.getClicker().sendMessage("§cМагазин недоступен: "+e.getMessage());return;}
+ 		final Player player = event.getClicker();
+ 
+ 		ProfessionManager.getInstance().get(professionId).ifPresentOrElse(
+-				profession -> new ProfessionApplyMenu(this, player, profession).open(player),
++				profession -> new ProfessionApplyMenu(this, player, profession, npcId).open(player),
+ 				() -> getLogger().warning(
+ 						"Config references an unknown profession id: " + professionId
+ 				)
+@@ -269,9 +275,10 @@
+ 
+ 		switch (event.getSlot()) {
+ 			case ProfessionApplyMenu.TAKE_SLOT -> {
+-				if (PlayerManager.getInstance().hasProfession(player)) {
+-					return;
+-				}
++                boolean already=current.isPresent();
++                if(already && !current.get().getId().equalsIgnoreCase(profession.getId()))return;
++                if(shops.enabled() && (menu.getNpcId()==null || !shops.claim(player,menu.getNpcId(),profession.getId())))return;
++                if(already){player.sendMessage("§aМагазин закреплён. Уровень профессии сохранён.");Bukkit.getScheduler().runTask(this,() -> player.closeInventory());return;}
+ 
+ 				this.pendingResignations.remove(player.getUniqueId());
+ 				PlayerManager.getInstance().setProfession(player, profession);
+@@ -291,6 +298,8 @@
+ 				Bukkit.getScheduler().runTask(this, () -> player.closeInventory());
+ 			}
+ 
++            case ProfessionApplyMenu.SHOP_SLOT -> {if(menu.getNpcId()!=null)shops.open(player,menu.getNpcId(),false);}
++            case ProfessionApplyMenu.STOCK_SLOT -> {if(menu.getNpcId()!=null)shops.open(player,menu.getNpcId(),true);}
+ 			case ProfessionApplyMenu.RESIGN_SLOT -> {
+ 				if (current.isEmpty()
+ 						|| !current.get().getId().equalsIgnoreCase(profession.getId())) {
+--- a/NPCProfessions/src/main/java/com/drun/npcprofessions/ProfessionApplyMenu.java
++++ b/NPCProfessions/src/main/java/com/drun/npcprofessions/ProfessionApplyMenu.java
+@@ -19,6 +19,10 @@
+  */
+ public final class ProfessionApplyMenu implements InventoryHolder {
+ 
++	public static final int SHOP_SLOT=21, STOCK_SLOT=23;
++    private final String npcId;
++    public String getNpcId(){return npcId;}
++
+ 	public static final int ICON_SLOT = 11;
+ 
+ 	public static final int TAKE_SLOT = 13;
+@@ -34,6 +38,10 @@
+ 	private final Inventory inventory;
+ 
+ 	public ProfessionApplyMenu(NPCProfessionsPlugin plugin, Player player, Profession profession) {
++        this(plugin,player,profession,null);
++    }
++    public ProfessionApplyMenu(NPCProfessionsPlugin plugin, Player player, Profession profession,String npcId) {
++        this.npcId=npcId;
+ 		this.plugin = plugin;
+ 		this.player = player;
+ 		this.profession = profession;
+@@ -71,7 +79,10 @@
+ 		final ItemStack takeButton = new ItemStack(hasProfession ? Material.RED_STAINED_GLASS_PANE : Material.WRITABLE_BOOK);
+ 		final var takeMeta = takeButton.getItemMeta();
+ 
+-		if(hasProfession) {
++		if(matchesOwn && npcId!=null && plugin.getShops()!=null && plugin.getShops().enabled()) {
++            takeMeta.setDisplayName(colorize("&aЗакрепить магазин за собой"));
++            takeMeta.setLore(List.of(colorize("&7Для действующих работников, без сброса уровня"),colorize("&7Одно рабочее место на игрока; NPC должен быть свободен")));
++        } else if(hasProfession) {
+ 			takeMeta.setDisplayName(colorize("&cУ вас уже есть профессия"));
+ 			takeMeta.setLore(List.of(colorize("&7Сначала уволитесь с текущей профессии")));
+ 		} else {
+@@ -119,6 +130,12 @@
+ 		this.inventory.setItem(ICON_SLOT, icon);
+ 		this.inventory.setItem(TAKE_SLOT, takeButton);
+ 		this.inventory.setItem(RESIGN_SLOT, resignButton);
++        if(npcId!=null && plugin.getShops()!=null && plugin.getShops().enabled()) {
++            ItemStack shop=new ItemStack(Material.EMERALD);var sm=shop.getItemMeta();sm.setDisplayName(colorize("&aМагазин"));sm.setLore(List.of(colorize("&7Покупка товаров со склада владельца")));shop.setItemMeta(sm);inventory.setItem(SHOP_SLOT,shop);
++            if(plugin.getShops().isOwner(player,npcId)) {
++                ItemStack stock=new ItemStack(Material.CHEST);var m=stock.getItemMeta();m.setDisplayName(colorize("&eМой склад"));m.setLore(List.of(colorize("&7Товары, цены и снятие остатков")));stock.setItemMeta(m);inventory.setItem(STOCK_SLOT,stock);
++            }
++        }
+ 	}
+ 
+ 	private boolean isOwnProfession() {
+--- a/NPCProfessions/src/main/java/com/drun/npcprofessions/shop/EconomyPort.java
++++ b/NPCProfessions/src/main/java/com/drun/npcprofessions/shop/EconomyPort.java
+@@ -0,0 +1,11 @@
++package com.drun.npcprofessions.shop;
++import java.util.UUID;
++public interface EconomyPort {
++    enum Result { SUCCESS, FAILURE, UNKNOWN }
++    default EconomyPort snapshot(){return this;}
++    boolean available();
++    double balance(UUID player);
++    int digits();
++    Result withdraw(UUID player,long cents);
++    Result deposit(UUID player,long cents);
++}
+--- a/NPCProfessions/src/main/java/com/drun/npcprofessions/shop/ItemStorage.java
++++ b/NPCProfessions/src/main/java/com/drun/npcprofessions/shop/ItemStorage.java
+@@ -0,0 +1,25 @@
++package com.drun.npcprofessions.shop;
++import java.security.MessageDigest;
++import java.util.*;
++import org.bukkit.inventory.*;
++public final class ItemStorage {
++    private ItemStorage(){}
++    public static ItemStack unit(ItemStack item){ItemStack v=item.clone();v.setAmount(1);return v;}
++    public static byte[] encode(ItemStack item){return unit(item).serializeAsBytes();}
++    public static ItemStack decode(byte[] bytes){return ItemStack.deserializeBytes(bytes);}
++    public static String fingerprint(byte[] bytes){try{return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));}catch(Exception e){throw new IllegalStateException(e);}}
++    public static int capacity(PlayerInventory inv,ItemStack item){
++        int count=0,max=item.getMaxStackSize();
++        for(ItemStack slot:inv.getStorageContents()) {
++            if(slot==null||slot.getType().isAir())count+=max;
++            else if(slot.isSimilar(item))count+=Math.max(0,Math.min(max,slot.getMaxStackSize())-slot.getAmount());
++        }return count;
++    }
++    public static ItemStack[] snapshot(PlayerInventory inv){return Arrays.stream(inv.getStorageContents()).map(x->x==null?null:x.clone()).toArray(ItemStack[]::new);}
++    public static boolean give(PlayerInventory inv,ItemStack unit,int qty){
++        if(capacity(inv,unit)<qty)return false;
++        ItemStack[] before=snapshot(inv);
++        try{int left=qty;while(left>0){ItemStack part=unit.clone();int sent=Math.min(left,unit.getMaxStackSize());part.setAmount(sent);if(!inv.addItem(part).isEmpty()){inv.setStorageContents(before);return false;}left-=sent;}return true;}
++        catch(Exception e){inv.setStorageContents(before);return false;}
++    }
++}
+--- a/NPCProfessions/src/main/java/com/drun/npcprofessions/shop/Money.java
++++ b/NPCProfessions/src/main/java/com/drun/npcprofessions/shop/Money.java
+@@ -0,0 +1,17 @@
++package com.drun.npcprofessions.shop;
++import java.math.*;
++public final class Money {
++    public static final long MAX_UNIT = 100_000_000_000L;
++    private Money() {}
++    public static long parse(String text, int fractionalDigits) {
++        if (!text.matches("[0-9]{1,10}([.,][0-9]{1,2})?")) throw new IllegalArgumentException("Введите положительную цену, не более двух знаков после запятой.");
++        BigDecimal value = new BigDecimal(text.replace(',', '.'));
++        long cents = value.movePointRight(2).longValueExact();
++        if (cents <= 0 || cents > MAX_UNIT) throw new IllegalArgumentException("Цена должна быть от 0.01 до 1 000 000 000.");
++        if (fractionalDigits == 0 && cents % 100 != 0 || fractionalDigits == 1 && cents % 10 != 0)
++            throw new IllegalArgumentException("Экономика не поддерживает такую точность цены.");
++        return cents;
++    }
++    public static double amount(long cents) { if(cents < 0) throw new IllegalArgumentException(); return BigDecimal.valueOf(cents,2).doubleValue(); }
++    public static String text(long cents) { return BigDecimal.valueOf(cents,2).toPlainString(); }
++}
+--- a/NPCProfessions/src/main/java/com/drun/npcprofessions/shop/ShopManager.java
++++ b/NPCProfessions/src/main/java/com/drun/npcprofessions/shop/ShopManager.java
+@@ -0,0 +1,244 @@
++package com.drun.npcprofessions.shop;
++
++import com.drun.npcprofessions.NPCProfessionsPlugin;
++import com.gilles_m.rp_professions.RPProfessions;
++import com.gilles_m.rp_professions.manager.PlayerManager;
++import com.gilles_m.rp_professions.event.PlayerProfessionChangeEvent;
++import io.papermc.paper.event.player.AsyncChatEvent;
++import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
++import org.bukkit.*;
++import org.bukkit.command.*;
++import org.bukkit.configuration.file.YamlConfiguration;
++import org.bukkit.entity.Player;
++import org.bukkit.event.*;
++import org.bukkit.event.inventory.*;
++import org.bukkit.event.player.PlayerQuitEvent;
++import org.bukkit.inventory.*;
++import java.io.File;
++import java.util.*;
++import java.util.concurrent.ConcurrentHashMap;
++
++public final class ShopManager implements Listener, CommandExecutor, AutoCloseable {
++    private final NPCProfessionsPlugin plugin;
++    private final ShopStore store;
++    private final EconomyPort money;
++    private final TradeEngine trades;
++    private YamlConfiguration config;
++    private boolean faulted=false,enabled;
++    private int maxBuy;
++    private final Map<UUID,PendingPrice> prices=new ConcurrentHashMap<>();
++    private record PendingPrice(String npc,long stock,long expires){}
++    public ShopManager(NPCProfessionsPlugin plugin) throws Exception {
++        this.plugin=plugin;if(!new File(plugin.getDataFolder(),"shops.yml").exists())plugin.saveResource("shops.yml",false);
++        store=new ShopStore(new File(plugin.getDataFolder(),"shops.db").toPath());
++        EconomyPort bridge;
++        try {Class.forName("net.milkbowl.vault.economy.Economy");bridge=new VaultEconomy();}
++        catch(LinkageError|ClassNotFoundException e) {
++            bridge=new EconomyPort(){public boolean available(){return false;}public double balance(UUID u){return 0;}public int digits(){return 2;}public Result withdraw(UUID u,long c){return Result.FAILURE;}public Result deposit(UUID u,long c){return Result.FAILURE;}};
++        }
++        money=bridge;trades=new TradeEngine(store,money,plugin.getLogger());reload();
++        Bukkit.getPluginManager().registerEvents(this,plugin);
++        Objects.requireNonNull(plugin.getCommand("rppshop")).setExecutor(this);
++        if(!store.pending().isEmpty())plugin.getLogger().severe("Unfinished shop operations: trading blocked. Use /rppshop status.");
++    }
++    public void reload(){
++        config=YamlConfiguration.loadConfiguration(new File(plugin.getDataFolder(),"shops.yml"));
++        enabled=config.getBoolean("enabled",true);maxBuy=Math.max(1,Math.min(64,config.getInt("max-buy-per-click",64)));
++        prices.clear();
++        for(Player p:Bukkit.getOnlinePlayers())if(p.getOpenInventory().getTopInventory().getHolder() instanceof ShopView)p.closeInventory();
++    }
++    public String profession(int npcId,String fallback){return config.getString("npc-bindings."+npcId,fallback);}
++    public boolean enabled(){return enabled;}
++    private void ready() throws Exception {
++        if(!enabled)throw new IllegalStateException("Магазины отключены.");
++        if(faulted||store.faulted()||!store.pending().isEmpty())throw new IllegalStateException("Торговля приостановлена: администратору — /rppshop status.");
++    }
++    private void error(CommandSender p,Exception e){p.sendMessage("§c"+(e.getMessage()==null?"Ошибка магазина":e.getMessage()));plugin.getLogger().warning("Shop: "+e);}
++    private boolean hasProfession(UUID owner,String profession){
++        Player online=Bukkit.getPlayer(owner);
++        if(online!=null)return PlayerManager.getInstance().getProfession(online).map(v->v.getId().equalsIgnoreCase(profession)).orElse(false);
++        File file=new File(RPProfessions.getInstance().getDataFolder(),"player_data/"+owner+".yml");
++        // Offline profiles are read without creating/replacing player data.
++        if(!file.isFile())throw new IllegalStateException("Профиль офлайн-владельца не найден; нужна проверка администратора.");
++        YamlConfiguration profile=new YamlConfiguration();
++        try{profile.load(file);}catch(Exception e){throw new IllegalStateException("Невозможно прочитать профиль владельца",e);}
++        String id=profile.getString("tags.PROFESSION","");
++        return id.equalsIgnoreCase(profession);
++    }
++    private ShopStore.Job active(String npc) throws Exception {
++        ShopStore.Job j=store.job(npc);
++        if(j==null||j.owner()==null)throw new IllegalStateException("У магазина пока нет владельца.");
++        if(!hasProfession(UUID.fromString(j.owner()),j.profession()))throw new IllegalStateException("Владелец больше не работает по этой профессии.");
++        return j;
++    }
++    private ShopStore.Job owned(Player p,String npc) throws Exception {
++        ShopStore.Job j=active(npc);
++        if(!p.getUniqueId().toString().equals(j.owner()))throw new IllegalStateException("Этот магазин вам больше не принадлежит.");
++        return j;
++    }
++    public boolean claim(Player p,String npc,String profession){
++        try {ready();store.ensureJob(npc,profession);
++            ShopStore.Job j=store.job(npc);
++            if(j.owner()!=null&&!hasProfession(UUID.fromString(j.owner()),j.profession()))store.release(UUID.fromString(j.owner()));
++            if(!store.claim(npc,p.getUniqueId())){p.sendMessage("§cМесто занято, либо у вас уже есть другой магазин.");return false;}
++            return true;
++        }catch(Exception e){error(p,e);return false;}
++    }
++    public void prepare(String npc,String profession) throws Exception {if(enabled)store.ensureJob(npc,profession);}
++    public boolean isOwner(Player p,String npc){try{return p.getUniqueId().toString().equals(owned(p,npc).owner());}catch(Exception e){return false;}}
++    public void open(Player p,String npc,boolean owner){defer(()->show(p,npc,owner?ShopView.Mode.OWNER:ShopView.Mode.BUY,0));}
++    private void defer(Runnable r){Bukkit.getScheduler().runTask(plugin,r);}
++    private static ItemStack button(Material mat,String name,List<String> lore){ItemStack i=new ItemStack(mat);var m=i.getItemMeta();m.setDisplayName(name);m.setLore(lore);i.setItemMeta(m);return i;}
++    private void show(Player p,String npc,ShopView.Mode mode,int requested){
++        if(!p.isOnline())return;
++        try{
++            if(!enabled)throw new IllegalStateException("Магазины отключены.");
++            String owner=p.getUniqueId().toString();
++            if(mode!=ShopView.Mode.STORAGE)owner=(mode==ShopView.Mode.OWNER?owned(p,npc):active(npc)).owner();
++            List<ShopStore.Stock> rows=store.stocks(mode==ShopView.Mode.STORAGE?null:npc,owner).stream().filter(s->mode!=ShopView.Mode.BUY||s.price()>0).toList();
++            int page=Math.max(0,Math.min(requested,Math.max(0,(rows.size()-1)/45)));
++            ShopView view=new ShopView(p.getUniqueId(),npc,mode,page);
++            for(int i=page*45;i<Math.min(rows.size(),(page+1)*45);i++){
++                ShopStore.Stock s=rows.get(i);ItemStack item=ItemStorage.decode(s.item());
++                item.setAmount(Math.min(item.getMaxStackSize(),s.quantity()));
++                var meta=item.getItemMeta();List<String> lore=meta.hasLore()?new ArrayList<>(meta.getLore()):new ArrayList<>();
++                lore.add("§7На складе: §f"+s.quantity());lore.add(s.price()>0?"§7Цена за 1: §e"+Money.text(s.price()):"§cЦена не установлена (не продаётся)");
++                if(mode==ShopView.Mode.BUY){lore.add("§aЛКМ — купить 1");lore.add("§aShift+ЛКМ — до "+maxBuy+" шт.");}
++                else if(mode==ShopView.Mode.OWNER){lore.add("§eЛКМ — назначить цену в чате");lore.add("§aПКМ — забрать до 64 шт.");}
++                else lore.add("§aЛКМ — забрать до 64 шт.");
++                meta.setLore(lore);item.setItemMeta(meta);int slot=i%45;view.slots.put(slot,s.id());view.displayedPrices.put(slot,s.price());view.getInventory().setItem(slot,item);
++            }
++            view.getInventory().setItem(45,button(Material.PAPER,"§fСтраница "+(page+1),List.of("§7Shift+ЛКМ по предмету снизу:",mode==ShopView.Mode.OWNER?"§7внести стопку на склад":"§7Вклад доступен владельцу у своего NPC")));
++            if(page>0)view.getInventory().setItem(48,button(Material.ARROW,"§eНазад",List.of()));
++            if((page+1)*45<rows.size())view.getInventory().setItem(50,button(Material.ARROW,"§eДалее",List.of()));
++            view.getInventory().setItem(53,button(Material.BARRIER,"§cЗакрыть",List.of("§7Выбор/увольнение — снова ПКМ по NPC")));
++            p.openInventory(view.getInventory());
++        }catch(Exception e){error(p,e);}
++    }
++    @EventHandler(priority=EventPriority.HIGHEST)
++    public void click(InventoryClickEvent e){
++        if(!(e.getView().getTopInventory().getHolder() instanceof ShopView v))return;
++        boolean cancelled=e.isCancelled();e.setCancelled(true);
++        if(cancelled||!(e.getWhoClicked() instanceof Player p)||!p.getUniqueId().equals(v.viewer))return;
++        try{
++            if(e.getClickedInventory()==p.getInventory()){
++                if(v.mode==ShopView.Mode.OWNER&&e.getClick()==ClickType.SHIFT_LEFT&&e.getCursor().getType().isAir())deposit(p,v,e.getSlot());
++                return;
++            }
++            if(e.getClickedInventory()!=v.getInventory())return;
++            int slot=e.getSlot();
++            if(e.getClick()!=ClickType.LEFT&&e.getClick()!=ClickType.RIGHT&&e.getClick()!=ClickType.SHIFT_LEFT)return;
++            if(slot==53){defer(p::closeInventory);return;}
++            if(slot==48&&v.page>0){defer(()->show(p,v.npc,v.mode,v.page-1));return;}
++            if(slot==50&&v.getInventory().getItem(50)!=null){defer(()->show(p,v.npc,v.mode,v.page+1));return;}
++            Long id=v.slots.get(slot);if(id==null)return;
++            ready();ShopStore.Stock s=store.stock(id);if(s==null||s.quantity()==0)throw new IllegalStateException("Товар закончился.");
++            if(v.mode==ShopView.Mode.BUY){
++                if(!Objects.equals(v.displayedPrices.get(slot),s.price()))throw new IllegalStateException("Цена изменилась. Откройте магазин заново перед покупкой.");
++                ShopStore.Job job=active(v.npc);
++                if(!s.npc().equals(v.npc)||!s.owner().equals(job.owner()))throw new IllegalStateException("Владелец магазина изменился. Откройте меню заново.");
++                if(e.getClick()!=ClickType.LEFT&&e.getClick()!=ClickType.SHIFT_LEFT)return;
++                ItemStack unit=ItemStorage.decode(s.item());int qty=1;
++                if(e.getClick()==ClickType.SHIFT_LEFT){
++                    if(!money.available())throw new IllegalStateException("Vault Economy недоступна.");
++                    long affordable=s.price()>0?(long)Math.floor((money.balance(p.getUniqueId())+0.000001)/Money.amount(s.price())):0;
++                    qty=(int)Math.min(Math.min(maxBuy,s.quantity()),Math.min(ItemStorage.capacity(p.getInventory(),unit),Math.min(64,affordable)));
++                }
++                final int count=qty;
++                TradeEngine.Outcome result=trades.buy(p.getUniqueId(),s,qty,new TradeEngine.Delivery(){
++                    public boolean hasRoom(){return ItemStorage.capacity(p.getInventory(),unit)>=count;}
++                    public boolean give(){return ItemStorage.give(p.getInventory(),unit,count);}
++                });
++                p.sendMessage((result.success()?"§a":"§c")+result.message());
++                defer(()->show(p,v.npc,v.mode,v.page));
++            }else{
++                if(!s.owner().equals(p.getUniqueId().toString()))throw new IllegalStateException("Это не ваш товар.");
++                if(v.mode==ShopView.Mode.OWNER){owned(p,v.npc);if(!s.npc().equals(v.npc))throw new IllegalStateException("Другой склад");}
++                if(v.mode==ShopView.Mode.OWNER&&e.getClick()==ClickType.LEFT){
++                    prices.put(p.getUniqueId(),new PendingPrice(v.npc,id,System.currentTimeMillis()+60_000));
++                    defer(p::closeInventory);p.sendMessage("§eВведите цену за 1 шт. в чат (60 сек.), например 12.50. Отмена: отмена");
++                }else if(v.mode==ShopView.Mode.STORAGE&&e.getClick()==ClickType.LEFT||v.mode==ShopView.Mode.OWNER&&e.getClick()==ClickType.RIGHT)withdraw(p,v,s);
++            }
++        }catch(Exception ex){error(p,ex);}
++    }
++    private void deposit(Player p,ShopView v,int slot) throws Exception {
++        ready();owned(p,v.npc);
++        if(slot<0||slot>=36)return;
++        ItemStack actual=p.getInventory().getItem(slot);
++        if(actual==null||actual.getType().isAir()||actual.getAmount()<=0||actual.getAmount()>64)return;
++        byte[] bytes=ItemStorage.encode(actual);
++        long id=store.itemRow(v.npc,p.getUniqueId().toString(),ItemStorage.fingerprint(bytes),bytes);
++        ShopStore.Stock s=store.stock(id);int count=actual.getAmount();
++        if(s.quantity()>Integer.MAX_VALUE-count)throw new IllegalStateException("Склад заполнен.");
++        String op=store.begin("DEPOSIT",p.getUniqueId().toString(),s,count,0,false);
++        store.stage(op,"REMOVING");
++        try{p.getInventory().setItem(slot,null);store.complete(op,true);}
++        catch(Exception e){
++            // Do not restore automatically after an ambiguous DB commit: it may already have credited the stock.
++            store.review(op);faulted=true;store.markFault("Deposit review "+op);plugin.getLogger().severe("Deposit review "+op+": "+e);throw new IllegalStateException("Ошибка вклада, операция "+op+" требует проверки.");
++        }
++        p.sendMessage("§aНа склад добавлено: "+count);defer(()->show(p,v.npc,v.mode,v.page));
++    }
++    private void withdraw(Player p,ShopView v,ShopStore.Stock s) throws Exception {
++        ItemStack unit=ItemStorage.decode(s.item());int count=Math.min(64,Math.min(s.quantity(),ItemStorage.capacity(p.getInventory(),unit)));
++        if(count<=0)throw new IllegalStateException("Нет места в инвентаре.");
++        String op=store.begin("WITHDRAW",p.getUniqueId().toString(),s,count,0,true);
++        store.stage(op,"DELIVERING");
++        if(!ItemStorage.give(p.getInventory(),unit,count)){store.cancel(op);throw new IllegalStateException("Выдача отменена, товар остался на складе.");}
++        store.complete(op,false);p.sendMessage("§aСо склада получено: "+count);defer(()->show(p,v.npc,v.mode,v.page));
++    }
++    @EventHandler(priority=EventPriority.HIGHEST) public void drag(InventoryDragEvent e){if(e.getView().getTopInventory().getHolder() instanceof ShopView)e.setCancelled(true);}
++    @EventHandler(priority=EventPriority.LOWEST) public void chat(AsyncChatEvent e){
++        PendingPrice pending=prices.remove(e.getPlayer().getUniqueId());if(pending==null)return;
++        e.setCancelled(true);String text=PlainTextComponentSerializer.plainText().serialize(e.message()).trim();
++        defer(()->{
++            Player p=e.getPlayer();if(!p.isOnline())return;
++            if(System.currentTimeMillis()>pending.expires()){p.sendMessage("§cВремя ввода цены истекло.");return;}
++            if(text.equalsIgnoreCase("отмена")){p.sendMessage("§7Цена не изменена.");return;}
++            try{ready();owned(p,pending.npc());ShopStore.Stock s=store.stock(pending.stock());
++                if(s==null||!s.npc().equals(pending.npc())||!s.owner().equals(p.getUniqueId().toString()))throw new IllegalStateException("Товар недоступен.");
++                if(!money.available())throw new IllegalStateException("Vault Economy недоступна.");
++                long price=Money.parse(text,money.digits());store.price(s.id(),s.owner(),price);p.sendMessage("§aЦена: "+Money.text(price));show(p,pending.npc(),ShopView.Mode.OWNER,0);
++            }catch(Exception ex){error(p,ex);}
++        });
++    }
++    @EventHandler public void quit(PlayerQuitEvent e){prices.remove(e.getPlayer().getUniqueId());}
++    @EventHandler public void professionChanged(PlayerProfessionChangeEvent e){
++        if(e.getOldId()==null)return; // Initial appointment follows the successful workplace claim.
++        try{store.release(e.getPlayer().getUniqueId());prices.remove(e.getPlayer().getUniqueId());
++            if(e.getPlayer().getOpenInventory().getTopInventory().getHolder() instanceof ShopView)defer(e.getPlayer()::closeInventory);
++        }catch(Exception ex){faulted=true;store.markFault("Failed to release shop: "+ex);plugin.getLogger().severe("Failed to release shop: "+ex);}
++    }
++    @Override public boolean onCommand(CommandSender sender,Command c,String label,String[] args){
++        try {
++            if(args.length==1&&args[0].equalsIgnoreCase("storage")){
++                if(sender instanceof Player p)defer(()->show(p,null,ShopView.Mode.STORAGE,0));else sender.sendMessage("Только игрок.");return true;
++            }
++            if(!sender.hasPermission("rppshop.admin")){sender.sendMessage("§e/rppshop storage — забрать свои остатки товаров");return true;}
++            if(args.length==1&&args[0].equalsIgnoreCase("status")){
++                sender.sendMessage("§eEconomy: "+(money.available()?"доступна":"недоступна")+"; ошибка хранилища: "+(faulted||store.faulted()));
++                List<ShopStore.Operation> pending=store.pending();sender.sendMessage("§eНезавершённых операций: "+pending.size());
++                for(var o:pending)sender.sendMessage(o.id()+" "+o.kind()+" "+o.stage()+" player="+o.player()+" seller="+o.owner()+" stock="+o.stock()+" qty="+o.qty()+" total="+Money.text(o.total()));return true;
++            }
++            if(args.length==2&&args[0].equalsIgnoreCase("release")){
++                UUID owner=UUID.fromString(args[1]);store.release(owner);prices.remove(owner);
++                plugin.getLogger().warning(sender.getName()+" manually released workplace for "+owner);
++                sender.sendMessage("§aРабочее место освобождено. Профессия, уровень и личные товары сохранены.");return true;
++            }
++            if(args.length==1&&args[0].equalsIgnoreCase("resume")){
++                store.resume();faulted=false;plugin.getLogger().warning(sender.getName()+" manually resumed shops after recovery checks");sender.sendMessage("§aТорговля возобновлена после ручной проверки.");return true;
++            }
++            if(args.length==3&&args[0].equalsIgnoreCase("resolve")&&(args[2].equalsIgnoreCase("restore")||args[2].equalsIgnoreCase("close"))){
++                ShopStore.Operation op=store.operation(args[1]);
++                if(op==null)throw new IllegalArgumentException("Операция не найдена.");
++                if(args[2].equalsIgnoreCase("restore")&&!op.reserved())throw new IllegalArgumentException("DEPOSIT не резервирует товар. Сначала вручную сверить склад/инвентарь, затем close.");
++                store.resolve(args[1],args[2].equalsIgnoreCase("restore"),"RESOLVED");
++                plugin.getLogger().warning(sender.getName()+" manually resolved shop operation "+op+" action="+args[2]);
++                sender.sendMessage("§aЗакрыто. Деньги и предметы автоматически НЕ выдавались. "+(args[2].equalsIgnoreCase("restore")?"Резерв возвращён на склад.":"Резерв не возвращён."));return true;
++            }
++            sender.sendMessage("§e/rppshop storage | status | resume | release <playerUUID> | resolve <UUID> <restore|close>");
++            sender.sendMessage("§cresolve — только после ручной сверки денег и вещей! После исправления ошибки хранилища и сверки данных — /rppshop resume.");
++        }catch(Exception e){error(sender,e);}return true;
++    }
++    @Override public void close() throws Exception {prices.clear();for(Player p:Bukkit.getOnlinePlayers())if(p.getOpenInventory().getTopInventory().getHolder() instanceof ShopView)p.closeInventory();store.close();}
++}
+--- a/NPCProfessions/src/main/java/com/drun/npcprofessions/shop/ShopStore.java
++++ b/NPCProfessions/src/main/java/com/drun/npcprofessions/shop/ShopStore.java
+@@ -0,0 +1,121 @@
++package com.drun.npcprofessions.shop;
++
++import java.nio.file.Path;
++import java.sql.*;
++import java.util.*;
++
++/** Single main-thread connection; SQLite FULL sync and durable operation journal. */
++public final class ShopStore implements AutoCloseable {
++    public record Job(String npc, String profession, String owner) {}
++    public record Stock(long id, String npc, String owner, String fingerprint, byte[] item, int quantity, long price) {}
++    public record Operation(String id, String kind, String stage, String player, String owner, long stock, int qty, long total, boolean reserved) {}
++    private final Connection db;
++    private final Path faultMarker;
++    public ShopStore(Path file) throws Exception {
++        faultMarker=file.resolveSibling("shops-recovery-required.txt");
++        Class.forName("org.sqlite.JDBC");
++        db=DriverManager.getConnection("jdbc:sqlite:"+file.toAbsolutePath());
++        try(Statement s=db.createStatement()) {
++            s.execute("PRAGMA journal_mode=WAL");s.execute("PRAGMA synchronous=FULL");s.execute("PRAGMA busy_timeout=3000");
++            s.execute("CREATE TABLE IF NOT EXISTS jobs(npc TEXT PRIMARY KEY, profession TEXT NOT NULL, owner TEXT UNIQUE)");
++            s.execute("CREATE TABLE IF NOT EXISTS stock(id INTEGER PRIMARY KEY AUTOINCREMENT,npc TEXT NOT NULL,owner TEXT NOT NULL,fingerprint TEXT NOT NULL,item BLOB NOT NULL,quantity INTEGER NOT NULL CHECK(quantity>=0),price INTEGER NOT NULL DEFAULT 0 CHECK(price>=0),UNIQUE(npc,owner,fingerprint))");
++            s.execute("CREATE TABLE IF NOT EXISTS operations(id TEXT PRIMARY KEY,kind TEXT NOT NULL,stage TEXT NOT NULL,player TEXT NOT NULL,owner TEXT NOT NULL,stock INTEGER NOT NULL,qty INTEGER NOT NULL,total INTEGER NOT NULL,reserved INTEGER NOT NULL,created INTEGER NOT NULL)");
++            s.execute("CREATE INDEX IF NOT EXISTS pending_operations ON operations(created) WHERE stage NOT IN ('DONE','CANCELLED','RESOLVED')");
++            s.execute("CREATE INDEX IF NOT EXISTS stock_by_owner ON stock(owner,npc,id) WHERE quantity>0");
++        }
++    }
++    private int update(String sql,Object... args) throws SQLException {
++        try(PreparedStatement s=db.prepareStatement(sql)) { bind(s,args);return s.executeUpdate(); }
++    }
++    private static void bind(PreparedStatement s,Object... args) throws SQLException {for(int i=0;i<args.length;i++)s.setObject(i+1,args[i]);}
++    private interface Tx<T> {T run() throws SQLException;}
++    private <T> T tx(Tx<T> action) throws SQLException {
++        db.setAutoCommit(false);
++        try {T value=action.run();db.commit();return value;}
++        catch(SQLException|RuntimeException e) {try{db.rollback();}catch(SQLException x){e.addSuppressed(x);}throw e;}
++        finally {db.setAutoCommit(true);}
++    }
++    public synchronized Job job(String npc) throws SQLException {
++        try(PreparedStatement s=db.prepareStatement("SELECT * FROM jobs WHERE npc=?")) {bind(s,npc);try(ResultSet r=s.executeQuery()){return r.next()?new Job(r.getString("npc"),r.getString("profession"),r.getString("owner")):null;}}
++    }
++    public synchronized void ensureJob(String npc,String profession) throws SQLException {
++        Job j=job(npc);
++        if(j==null) update("INSERT INTO jobs(npc,profession) VALUES(?,?)",npc,profession);
++        else if(!j.profession().equalsIgnoreCase(profession)) {
++            if(j.owner()!=null) throw new SQLException("NPC занят: сначала освободите рабочее место прежнего владельца.");
++            update("UPDATE jobs SET profession=? WHERE npc=?",profession,npc);
++        }
++    }
++    public synchronized boolean claim(String npc,UUID owner) throws SQLException {
++        Job j=job(npc);if(j==null) return false;if(owner.toString().equals(j.owner()))return true;
++        try{return update("UPDATE jobs SET owner=? WHERE npc=? AND owner IS NULL",owner.toString(),npc)==1;}
++        catch(SQLException e){if(e.getErrorCode()==19)return false;throw e;}
++    }
++    public synchronized void release(UUID owner) throws SQLException {update("UPDATE jobs SET owner=NULL WHERE owner=?",owner.toString());}
++    private static Stock read(ResultSet r) throws SQLException {return new Stock(r.getLong("id"),r.getString("npc"),r.getString("owner"),r.getString("fingerprint"),r.getBytes("item"),r.getInt("quantity"),r.getLong("price"));}
++    public synchronized Stock stock(long id) throws SQLException {
++        try(PreparedStatement s=db.prepareStatement("SELECT * FROM stock WHERE id=?")){bind(s,id);try(ResultSet r=s.executeQuery()){return r.next()?read(r):null;}}
++    }
++    public synchronized List<Stock> stocks(String npc,String owner) throws SQLException {
++        List<Stock> list=new ArrayList<>();
++        try(PreparedStatement s=db.prepareStatement("SELECT * FROM stock WHERE owner=? AND quantity>0"+(npc==null?"":" AND npc=?")+" ORDER BY npc,id")) {
++            if(npc==null)bind(s,owner);else bind(s,owner,npc);
++            try(ResultSet r=s.executeQuery()){while(r.next()) list.add(read(r));}
++        }return list;
++    }
++    public synchronized long itemRow(String npc,String owner,String fingerprint,byte[] item) throws SQLException {
++        update("INSERT OR IGNORE INTO stock(npc,owner,fingerprint,item,quantity) VALUES(?,?,?,?,0)",npc,owner,fingerprint,item);
++        try(PreparedStatement s=db.prepareStatement("SELECT id FROM stock WHERE npc=? AND owner=? AND fingerprint=?")){bind(s,npc,owner,fingerprint);try(ResultSet r=s.executeQuery()){if(!r.next())throw new SQLException("Missing stock");return r.getLong(1);}}
++    }
++    public synchronized void price(long id,String owner,long cents) throws SQLException {
++        if(cents<=0||cents>Money.MAX_UNIT)throw new IllegalArgumentException("Invalid price");
++        if(update("UPDATE stock SET price=? WHERE id=? AND owner=?",cents,id,owner)!=1)throw new SQLException("Stock not found");
++    }
++    /** Reserve before any inventory/economy side effect. Deposit journal has reserved=false. */
++    public synchronized String begin(String kind,String player,Stock stock,int qty,long total,boolean reserve) throws SQLException {
++        if(qty<=0 || qty>64)throw new IllegalArgumentException("Invalid quantity");
++        return tx(()->{
++            if(faulted() || !pending().isEmpty())throw new SQLException("Есть незавершённая операция. Нужна проверка администратора.");
++            if(reserve && update("UPDATE stock SET quantity=quantity-? WHERE id=? AND quantity>=?",qty,stock.id(),qty)!=1)throw new SQLException("Недостаточно товара.");
++            String id=UUID.randomUUID().toString();
++            update("INSERT INTO operations VALUES(?,?,?,?,?,?,?,?,?,?)",id,kind,"PREPARED",player,stock.owner(),stock.id(),qty,total,reserve?1:0,System.currentTimeMillis());
++            return id;
++        });
++    }
++    public synchronized void stage(String id,String stage) throws SQLException {
++        if(update("UPDATE operations SET stage=? WHERE id=? AND stage NOT IN ('DONE','CANCELLED','RESOLVED')",stage,id)!=1)throw new SQLException("Operation closed/missing");
++    }
++    public synchronized void complete(String id,boolean deposit) throws SQLException {
++        tx(()->{Operation op=operation(id);if(op==null||!active(op))throw new SQLException("Operation closed");
++            if(deposit && update("UPDATE stock SET quantity=quantity+? WHERE id=? AND quantity<=2147483647-?",op.qty(),op.stock(),op.qty())!=1)throw new SQLException("Переполнение склада");
++            stage(id,"DONE");return null;});
++    }
++    public synchronized void cancel(String id) throws SQLException {resolve(id,true,"CANCELLED");}
++    public synchronized void resolve(String id,boolean restore,String end) throws SQLException {
++        tx(()->{Operation op=operation(id);if(op==null||!active(op))throw new SQLException("Операция уже закрыта или не найдена");
++            if(restore&&op.reserved()&&update("UPDATE stock SET quantity=quantity+? WHERE id=? AND quantity<=2147483647-?",op.qty(),op.stock(),op.qty())!=1)throw new SQLException("Невозможно вернуть резерв");
++            stage(id,end);return null;});
++    }
++    private static boolean active(Operation op){return !Set.of("DONE","CANCELLED","RESOLVED").contains(op.stage());}
++    private static Operation readOp(ResultSet r) throws SQLException {return new Operation(r.getString("id"),r.getString("kind"),r.getString("stage"),r.getString("player"),r.getString("owner"),r.getLong("stock"),r.getInt("qty"),r.getLong("total"),r.getBoolean("reserved"));}
++    public synchronized Operation operation(String id) throws SQLException {
++        try(PreparedStatement s=db.prepareStatement("SELECT * FROM operations WHERE id=?")){bind(s,id);try(ResultSet r=s.executeQuery()){return r.next()?readOp(r):null;}}
++    }
++    public synchronized List<Operation> pending() throws SQLException {
++        List<Operation> result=new ArrayList<>();try(Statement s=db.createStatement();ResultSet r=s.executeQuery("SELECT * FROM operations WHERE stage NOT IN ('DONE','CANCELLED','RESOLVED') ORDER BY created")){while(r.next())result.add(readOp(r));}return result;
++    }
++    public boolean faulted(){return java.nio.file.Files.exists(faultMarker);}
++    public synchronized void review(String id) {
++        try {update("UPDATE operations SET stage='REVIEW_'||stage WHERE id=? AND stage NOT LIKE 'REVIEW_%'",id);}
++        catch(Exception e) {markFault("Could not mark operation "+id+": "+e);}
++    }
++    public void markFault(String reason) {
++        try{java.nio.file.Files.writeString(faultMarker,reason+"\nResolve pending operations and verify storage before /rppshop resume.\n");}
++        catch(Exception e){throw new IllegalStateException("Cannot persist shop recovery marker",e);}
++    }
++    public synchronized void resume() throws Exception {
++        if(!pending().isEmpty())throw new IllegalStateException("Сначала проверьте и закройте незавершённые операции.");
++        java.nio.file.Files.deleteIfExists(faultMarker);
++    }
++    @Override public synchronized void close() throws SQLException {db.close();}
++}
+--- a/NPCProfessions/src/main/java/com/drun/npcprofessions/shop/ShopView.java
++++ b/NPCProfessions/src/main/java/com/drun/npcprofessions/shop/ShopView.java
+@@ -0,0 +1,17 @@
++package com.drun.npcprofessions.shop;
++import org.bukkit.Bukkit;
++import org.bukkit.inventory.*;
++import java.util.*;
++public final class ShopView implements InventoryHolder {
++    public enum Mode { BUY, OWNER, STORAGE }
++    public final UUID viewer;
++    public final String npc;
++    public final Mode mode;
++    public final int page;
++    public final Map<Integer,Long> slots=new HashMap<>();
++    public final Map<Integer,Long> displayedPrices=new HashMap<>();
++    private final Inventory inventory;
++    public ShopView(UUID viewer,String npc,Mode mode,int page){this.viewer=viewer;this.npc=npc;this.mode=mode;this.page=page;
++        inventory=Bukkit.createInventory(this,54,switch(mode){case BUY->"§6Магазин профессии";case OWNER->"§2Склад магазина";case STORAGE->"§3Мои остатки товаров";});}
++    @Override public Inventory getInventory(){return inventory;}
++}
+--- a/NPCProfessions/src/main/java/com/drun/npcprofessions/shop/TradeEngine.java
++++ b/NPCProfessions/src/main/java/com/drun/npcprofessions/shop/TradeEngine.java
+@@ -0,0 +1,52 @@
++package com.drun.npcprofessions.shop;
++import java.util.*;
++import java.util.logging.Logger;
++/** External systems cannot commit atomically. Ambiguous results leave a durable admin-review journal. */
++public final class TradeEngine {
++    public interface Delivery {
++        boolean hasRoom();
++        /** Must restore its pre-delivery inventory on error or false. */
++        boolean give();
++    }
++    public record Outcome(boolean success,String message) {}
++    private final ShopStore store;private final EconomyPort money;private final Logger log;
++    public TradeEngine(ShopStore store,EconomyPort money,Logger log){this.store=store;this.money=money;this.log=log;}
++    public Outcome buy(UUID buyer,ShopStore.Stock stock,int qty,Delivery delivery) {
++        String op=null;
++        try {
++            EconomyPort money=this.money.snapshot();
++            if(qty<=0||qty>64||stock.price()<=0||stock.price()>Money.MAX_UNIT) return new Outcome(false,"Некорректный товар или количество.");
++            UUID owner=UUID.fromString(stock.owner());
++            if(owner.equals(buyer))return new Outcome(false,"Свой товар можно забрать через склад.");
++            long total=Math.multiplyExact(stock.price(),qty);
++            if(!money.available())return new Outcome(false,"Vault Economy недоступна. Покупка отменена.");
++            int digits=money.digits();if(digits==0&&stock.price()%100!=0||digits==1&&stock.price()%10!=0)return new Outcome(false,"Цена несовместима с точностью валюты.");
++            if(!delivery.hasRoom())return new Outcome(false,"Недостаточно места в инвентаре.");
++            if(money.balance(buyer)+0.000001<Money.amount(total))return new Outcome(false,"Недостаточно денег.");
++            op=store.begin("BUY",buyer.toString(),stock,qty,total,true);
++            store.stage(op,"WITHDRAWING");
++            var debit=money.withdraw(buyer,total);
++            if(debit==EconomyPort.Result.FAILURE){store.cancel(op);return new Outcome(false,"Списание отклонено экономикой.");}
++            if(debit!=EconomyPort.Result.SUCCESS)return review(op);
++            store.stage(op,"DEPOSITING");
++            var credit=money.deposit(owner,total);
++            if(credit==EconomyPort.Result.UNKNOWN)return review(op);
++            if(credit==EconomyPort.Result.FAILURE){
++                store.stage(op,"REFUNDING");
++                if(money.deposit(buyer,total)!=EconomyPort.Result.SUCCESS)return review(op);
++                store.cancel(op);return new Outcome(false,"Оплата продавцу отклонена. Деньги возвращены.");
++            }
++            store.stage(op,"DELIVERING");
++            if(!delivery.hasRoom()||!delivery.give()) {
++                store.stage(op,"REVERSING_SELLER");
++                if(money.withdraw(owner,total)!=EconomyPort.Result.SUCCESS)return review(op);
++                store.stage(op,"REFUNDING");
++                if(money.deposit(buyer,total)!=EconomyPort.Result.SUCCESS)return review(op);
++                store.cancel(op);return new Outcome(false,"Выдача отменена, деньги возвращены.");
++            }
++            store.complete(op,false);
++            return new Outcome(true,"Куплено: "+qty+" шт. за "+Money.text(total));
++        }catch(Exception e){log.severe("Shop buy failed, operation="+op+": "+e);return op==null?new Outcome(false,"Ошибка магазина. Покупка не начата."):review(op);}
++    }
++    private Outcome review(String id){store.review(id);log.severe("SHOP REVIEW REQUIRED: "+id+". Trading is blocked until /rppshop resolve.");return new Outcome(false,"Операция требует проверки администратора: "+id+". Не повторяйте оплату.");}
++}
+--- a/NPCProfessions/src/main/java/com/drun/npcprofessions/shop/VaultEconomy.java
++++ b/NPCProfessions/src/main/java/com/drun/npcprofessions/shop/VaultEconomy.java
+@@ -0,0 +1,29 @@
++package com.drun.npcprofessions.shop;
++import org.bukkit.Bukkit;
++import net.milkbowl.vault.economy.*;
++import java.util.UUID;
++import java.util.function.Supplier;
++/** API supplied by Vault, never shaded. No independent player balances. */
++public final class VaultEconomy implements EconomyPort {
++    private final Economy pinned;
++    private final boolean locked;
++    public VaultEconomy(){this(null,false);}
++    private VaultEconomy(Economy pinned,boolean locked){this.pinned=pinned;this.locked=locked;}
++    private Economy provider() {
++        Economy e=Bukkit.getServicesManager().load(Economy.class);
++        return e!=null&&e.isEnabled()&&(!locked||e==pinned)?e:null;
++    }
++    @Override public EconomyPort snapshot(){return new VaultEconomy(provider(),true);}
++    public boolean available(){return provider()!=null;}
++    public double balance(UUID player){Economy e=provider();if(e==null)throw new IllegalStateException("Vault Economy недоступна");double b=e.getBalance(Bukkit.getOfflinePlayer(player));if(!Double.isFinite(b)||b<0)throw new IllegalStateException("Некорректный баланс Vault");return b;}
++    public int digits(){Economy e=provider();if(e==null)throw new IllegalStateException("Vault Economy недоступна");return e.fractionalDigits();}
++    private Result result(Supplier<EconomyResponse> call,long cents) {
++        try {EconomyResponse r=call.get();if(r==null)return Result.UNKNOWN;
++            if(r.transactionSuccess())return Double.isFinite(r.amount)&&Math.abs(r.amount-Money.amount(cents))<0.000001?Result.SUCCESS:Result.UNKNOWN;
++            // A failure response with nonzero amount is ambiguous; never retry it automatically.
++            return Double.isFinite(r.amount)&&r.amount==0?Result.FAILURE:Result.UNKNOWN;
++        }catch(Exception e){return Result.UNKNOWN;}
++    }
++    public Result withdraw(UUID p,long cents){Economy e=provider();if(e==null)return Result.FAILURE;return result(()->e.withdrawPlayer(Bukkit.getOfflinePlayer(p),Money.amount(cents)),cents);}
++    public Result deposit(UUID p,long cents){Economy e=provider();if(e==null)return Result.FAILURE;return result(()->e.depositPlayer(Bukkit.getOfflinePlayer(p),Money.amount(cents)),cents);}
++}
+--- a/NPCProfessions/src/main/resources/plugin.yml
++++ b/NPCProfessions/src/main/resources/plugin.yml
+@@ -9,7 +9,13 @@
+   - RPProfessions
+   - Citizens
+ 
++softdepend: [Vault]
++
+ permissions:
++  rppshop.admin:
++    description: Shop recovery and operation journal
++    default: op
++
+   rpp.admin:
+     description: Allows using /rppadmin rcd (resign cooldown reset)
+     default: op
+@@ -19,6 +25,10 @@
+     default: op
+ 
+ commands:
++  rppshop:
++    description: Shops and archived stock
++    usage: /rppshop storage
++
+   rppadmin:
+     description: NPCProfessions admin command
+     usage: /rppadmin rcd <player>
+--- a/NPCProfessions/src/main/resources/shops.yml
++++ b/NPCProfessions/src/main/resources/shops.yml
+@@ -0,0 +1,8 @@
++# Магазин привязан к UUID Citizens NPC; имя используется только для выбора профессии.
++# Один владелец на NPC и один NPC на игрока.
++enabled: true
++max-buy-per-click: 64
++# При необходимости: числовой ID Citizens NPC -> ID профессии.
++# Например: "12": BLACKSMITH
++# Если записи нет — используется npcs из config.yml.
++npc-bindings: {}
+--- a/RPProfessions-1.7.0/pom.xml
++++ b/RPProfessions-1.7.0/pom.xml
+@@ -6,7 +6,7 @@
+ 
+   <groupId>com.gilles_m</groupId>
+   <artifactId>rp-professions</artifactId>
+-  <version>1.7.2-sidebar</version>
++  <version>1.7.3-shops</version>
+   <packaging>pom</packaging>
+ 
+   <name>RPProfessions</name>
+--- a/RPProfessions-1.7.0/rp-professions-core/pom.xml
++++ b/RPProfessions-1.7.0/rp-professions-core/pom.xml
+@@ -6,7 +6,7 @@
+     <parent>
+         <groupId>com.gilles_m</groupId>
+         <artifactId>rp-professions</artifactId>
+-        <version>1.7.2-sidebar</version>
++        <version>1.7.3-shops</version>
+     </parent>
+     <artifactId>rp-professions-core</artifactId>
+ 
+--- a/RPProfessions-1.7.0/rp-professions-core/src/main/java/com/gilles_m/rp_professions/event/PlayerProfessionChangeEvent.java
++++ b/RPProfessions-1.7.0/rp-professions-core/src/main/java/com/gilles_m/rp_professions/event/PlayerProfessionChangeEvent.java
+@@ -0,0 +1,12 @@
++package com.gilles_m.rp_professions.event;
++import org.bukkit.entity.Player;
++import org.bukkit.event.*;
++/** Fired synchronously after an actual profession change, never after a level change. */
++public final class PlayerProfessionChangeEvent extends Event {
++    private static final HandlerList HANDLERS=new HandlerList();
++    private final Player player;private final String oldId,newId;
++    public PlayerProfessionChangeEvent(Player player,String oldId,String newId){this.player=player;this.oldId=oldId;this.newId=newId;}
++    public Player getPlayer(){return player;}public String getOldId(){return oldId;}public String getNewId(){return newId;}
++    @Override public HandlerList getHandlers(){return HANDLERS;}
++    public static HandlerList getHandlerList(){return HANDLERS;}
++}
+--- a/RPProfessions-1.7.0/rp-professions-core/src/main/java/com/gilles_m/rp_professions/manager/PlayerManager.java
++++ b/RPProfessions-1.7.0/rp-professions-core/src/main/java/com/gilles_m/rp_professions/manager/PlayerManager.java
+@@ -117,19 +117,27 @@
+ 	}
+ 
+ 	public void removeProfession(Player player) {
++        String oldId=getProfession(player).map(Profession::getId).orElse(null);
+ 		DataManager.getData(player).removeValue(PlayerTag.PROFESSION);
+ 		DataManager.getData(player).removeValue(PlayerTag.PROFESSION_LEVEL);
+ 		DataManager.getData(player).removeValue(PlayerTag.PROFESSION_PROGRESS);
++        changed(player,oldId,null);
+ 	}
+ 
+ 	public void setProfession(Player player, Profession profession) {
++        String oldId=getProfession(player).map(Profession::getId).orElse(null);
+ 		if(getProfession(player).map(current -> !current.getId().equals(profession.getId())).orElse(true)) {
+ 			DataManager.getData(player).removeValue(PlayerTag.PROFESSION_LEVEL);
+ 			DataManager.getData(player).removeValue(PlayerTag.PROFESSION_PROGRESS);
+ 		}
+ 		DataManager.getData(player).setTagValue(PlayerTag.PROFESSION, profession.getId());
+-	}
+-
++        changed(player,oldId,profession.getId());
++	}
++
++    private void changed(Player p,String oldId,String newId) {
++        if(!java.util.Objects.equals(oldId,newId) && org.bukkit.Bukkit.getServer()!=null)
++            org.bukkit.Bukkit.getPluginManager().callEvent(new com.gilles_m.rp_professions.event.PlayerProfessionChangeEvent(p,oldId,newId));
++    }
+ 	public void setProfessionLevel(Player player, final int level) {
+ 		DataManager.getData(player).setTagValue(PlayerTag.PROFESSION_LEVEL, Math.max(1, level));
+ 		setProfessionProgress(player, 0);
+--- a/RPProfessions-1.7.0/rp-professions-dist/pom.xml
++++ b/RPProfessions-1.7.0/rp-professions-dist/pom.xml
+@@ -6,10 +6,10 @@
+     <parent>
+         <groupId>com.gilles_m</groupId>
+         <artifactId>rp-professions</artifactId>
+-        <version>1.7.2-sidebar</version>
++        <version>1.7.3-shops</version>
+     </parent>
+     <artifactId>rp-professions-dist</artifactId>
+-    <version>1.7.2-sidebar</version>
++    <version>1.7.3-shops</version>
+     <packaging>jar</packaging>
+     <name>RPProfessions</name>
+ 
+--- a/RPProfessions-1.7.0/rp-professions-dist/src/main/resources/defaults/scoreboard.yml
++++ b/RPProfessions-1.7.0/rp-professions-dist/src/main/resources/defaults/scoreboard.yml
+@@ -3,5 +3,6 @@
+ # Обновление раз в секунду; без пересоздания панели на каждом обновлении.
+ refresh-ticks: 20
+ bar-segments: 10
+-# Не вытеснять скорборд другого плагина. Minecraft показывает одну боковую панель.
+-respect-other-scoreboards: true
++# true — не вытеснять чужую панель; false — показывать панель RPP.
++# Сохранено false по проверенной настройке вашего сервера.
++respect-other-scoreboards: false
+--- a/RPProfessions-1.7.0/rp-professions-v1_18_r1/pom.xml
++++ b/RPProfessions-1.7.0/rp-professions-v1_18_r1/pom.xml
+@@ -6,7 +6,7 @@
+     <parent>
+         <groupId>com.gilles_m</groupId>
+         <artifactId>rp-professions</artifactId>
+-        <version>1.7.2-sidebar</version>
++        <version>1.7.3-shops</version>
+     </parent>
+     <artifactId>rp-professions-v1_18_r1</artifactId>
+ 
+--- a/RPProfessions-1.7.0/rp-professions-v1_21_r1/pom.xml
++++ b/RPProfessions-1.7.0/rp-professions-v1_21_r1/pom.xml
+@@ -6,7 +6,7 @@
+     <parent>
+         <groupId>com.gilles_m</groupId>
+         <artifactId>rp-professions</artifactId>
+-        <version>1.7.2-sidebar</version>
++        <version>1.7.3-shops</version>
+     </parent>
+     <artifactId>rp-professions-v1_21_r1</artifactId>
+ 
+--- a/build-support/assemble.py
++++ b/build-support/assemble.py
+@@ -3,6 +3,7 @@
+ ROOT=Path(__file__).resolve().parents[1]
+ def assemble(classes, output):
+  output=Path(output);output.mkdir(parents=True,exist_ok=True);classes=Path(classes)
++ for old in output.glob('*.jar'):old.unlink()
+  base=ROOT/'build-support/baseline/RPProfessions-1.7.0.jar'
+  expected=(ROOT/'build-support/baseline/SHA256.txt').read_text().split()[0]
+  assert hashlib.sha256(base.read_bytes()).hexdigest()==expected,'Baseline JAR checksum mismatch'
+@@ -13,24 +14,29 @@
+  for p in classes.rglob('*.class'):
+   name=p.relative_to(classes).as_posix()
+   if name.startswith(('com/gilles_m/','com/github/spigot_gillesm/')):entries[name]=p.read_bytes()
+- entries['plugin.yml']=(ROOT/'RPProfessions-1.7.0/rp-professions-dist/src/main/resources/plugin.yml').read_text().replace('${project.name}','RPProfessions').replace('${project.version}','1.7.2-sidebar').replace('${main-class}','com.gilles_m.rp_professions.RPProfessions').encode()
++ entries['plugin.yml']=(ROOT/'RPProfessions-1.7.0/rp-professions-dist/src/main/resources/plugin.yml').read_text().replace('${project.name}','RPProfessions').replace('${project.version}','1.7.3-shops').replace('${main-class}','com.gilles_m.rp_professions.RPProfessions').encode()
+  resources=ROOT/'RPProfessions-1.7.0/rp-professions-dist/src/main/resources'
+  for p in (resources/'defaults').rglob('*'):
+   if p.is_file():entries[p.relative_to(resources).as_posix()]=p.read_bytes()
+  for name,data in list(entries.items()):
+   if name.startswith('META-INF/maven/com.gilles_m/') and name.endswith(('pom.xml','pom.properties')):
+-   entries[name]=data.replace(b'<version>1.7.0</version>',b'<version>1.7.2-sidebar</version>').replace(b'version=1.7.0',b'version=1.7.2-sidebar')
++   entries[name]=data.replace(b'<version>1.7.0</version>',b'<version>1.7.3-shops</version>').replace(b'version=1.7.0',b'version=1.7.3-shops')
+  def save(name,items):
+   with zipfile.ZipFile(output/name,'w',zipfile.ZIP_DEFLATED,compresslevel=9) as z:
+    for k,v in sorted(items.items()):
+     info=zipfile.ZipInfo(k,(2026,11,3,0,0,0));info.compress_type=zipfile.ZIP_DEFLATED;z.writestr(info,v)
+   print(name,(output/name).stat().st_size,'bytes')
+- save('RPProfessions-1.7.2-sidebar.jar',entries)
++ save('RPProfessions-1.7.3-shops.jar',entries)
+  for plugin,package in [('ForgeGuard','forgeguard'),('NPCProfessions','npcprofessions')]:
++  version='1.3.0-shops' if plugin=='NPCProfessions' else '1.2.1-fixed'
+   items={p.relative_to(classes).as_posix():p.read_bytes() for p in (classes/f'com/drun/{package}').rglob('*.class')}
++  if plugin=='NPCProfessions':
++   with zipfile.ZipFile(ROOT/'.build/deps/sqlite-jdbc.jar') as sqlite:
++    for name in sqlite.namelist():
++     if not name.endswith('/') and name!='META-INF/MANIFEST.MF' and not name.upper().endswith(('.SF','.DSA','.RSA')):items[name]=sqlite.read(name)
+   for p in (ROOT/plugin/'src/main/resources').rglob('*'):
+-   if p.is_file():items[p.relative_to(ROOT/plugin/'src/main/resources').as_posix()]=p.read_bytes().replace(b'${project.version}',b'1.2.1-fixed')
+-  save(f'{plugin}-1.2.1-fixed.jar',items)
++   if p.is_file():items[p.relative_to(ROOT/plugin/'src/main/resources').as_posix()]=p.read_bytes().replace(b'${project.version}',version.encode())
++  save(f'{plugin}-{version}.jar',items)
+  (output/'SHA256SUMS.txt').write_text(''.join(hashlib.sha256(p.read_bytes()).hexdigest()+'  '+p.name+'\n' for p in sorted(output.glob('*.jar'))))
+ if __name__=='__main__':
+  import sys
+--- a/build-support/dependencies.json
++++ b/build-support/dependencies.json
+@@ -148,5 +148,15 @@
+     "file": "snakeyaml.jar",
+     "url": "https://repo.maven.apache.org/maven2/org/yaml/snakeyaml/2.2/snakeyaml-2.2.jar",
+     "sha256": "1467931448a0817696ae2805b7b8b20bfb082652bf9c4efaed528930dc49389b"
++  },
++  {
++    "file": "vault2-api.jar",
++    "url": "https://cdn.modrinth.com/data/rj9SgaYL/versions/nEmMQYJq/vault-2.1.1-java21.jar",
++    "sha256": "cc028a1bc8a594badc8acc060179ac074d60fb9c99a0085774ac7927a306b0bf"
++  },
++  {
++    "file": "sqlite-jdbc.jar",
++    "url": "https://repo.maven.apache.org/maven2/org/xerial/sqlite-jdbc/3.46.1.3/sqlite-jdbc-3.46.1.3.jar",
++    "sha256": "4a4832720a65eaf7f4d6fd7ede52087b994dc5633c076f9e994dc0c8b4b0b4fa"
+   }
+-]+]
+--- a/build-support/paper-sources.txt
++++ b/build-support/paper-sources.txt
+@@ -20,3 +20,12 @@
+ libs/spigot-simple-libs/player-lib/src/main/java/com/github/spigot_gillesm/player_lib/PlayerTag.java
+ RPProfessions-1.7.0/rp-professions-core/src/main/java/com/gilles_m/rp_professions/object/StringHolder.java
+ RPProfessions-1.7.0/rp-professions-core/src/main/java/com/gilles_m/rp_professions/loader/StringHolderLoader.java
++RPProfessions-1.7.0/rp-professions-core/src/main/java/com/gilles_m/rp_professions/event/PlayerProfessionChangeEvent.java
++NPCProfessions/src/main/java/com/drun/npcprofessions/shop/Money.java
++NPCProfessions/src/main/java/com/drun/npcprofessions/shop/ShopStore.java
++NPCProfessions/src/main/java/com/drun/npcprofessions/shop/EconomyPort.java
++NPCProfessions/src/main/java/com/drun/npcprofessions/shop/VaultEconomy.java
++NPCProfessions/src/main/java/com/drun/npcprofessions/shop/TradeEngine.java
++NPCProfessions/src/main/java/com/drun/npcprofessions/shop/ItemStorage.java
++NPCProfessions/src/main/java/com/drun/npcprofessions/shop/ShopView.java
++NPCProfessions/src/main/java/com/drun/npcprofessions/shop/ShopManager.java
+--- a/server-configs/NPCProfessions/shops.yml
++++ b/server-configs/NPCProfessions/shops.yml
+@@ -0,0 +1,8 @@
++# Магазин привязан к UUID Citizens NPC; имя используется только для выбора профессии.
++# Один владелец на NPC и один NPC на игрока.
++enabled: true
++max-buy-per-click: 64
++# При необходимости: числовой ID Citizens NPC -> ID профессии.
++# Например: "12": BLACKSMITH
++# Если записи нет — используется npcs из config.yml.
++npc-bindings: {}
+--- a/server-configs/RPProfessions/scoreboard.yml
++++ b/server-configs/RPProfessions/scoreboard.yml
+@@ -3,5 +3,6 @@
+ # Обновление раз в секунду; без пересоздания панели на каждом обновлении.
+ refresh-ticks: 20
+ bar-segments: 10
+-# Не вытеснять скорборд другого плагина. Minecraft показывает одну боковую панель.
+-respect-other-scoreboards: true
++# true — не вытеснять чужую панель; false — показывать панель RPP.
++# Сохранено false по проверенной настройке вашего сервера.
++respect-other-scoreboards: false
+--- a/tests/PlayerProgressIntegrationTest.java
++++ b/tests/PlayerProgressIntegrationTest.java
+@@ -67,4 +67,28 @@
+         PlayerManager.getInstance().setProfession(player,other);
+         assertFalse(tags.containsKey(PlayerTag.PROFESSION_LEVEL));assertFalse(tags.containsKey(PlayerTag.PROFESSION_PROGRESS));
+     }
++
++    @Test void actualProfessionChangePublishesOldAndNewIdOnce() {
++        try(var bukkit=mockStatic(org.bukkit.Bukkit.class)) {
++            var manager=mock(org.bukkit.plugin.PluginManager.class);
++            bukkit.when(org.bukkit.Bukkit::getServer).thenReturn(mock(org.bukkit.Server.class));
++            bukkit.when(org.bukkit.Bukkit::getPluginManager).thenReturn(manager);
++            Profession other=new Profession(){};other.setId("FARMER");
++            PlayerManager.getInstance().setProfession(player,other);
++            var event=org.mockito.ArgumentCaptor.forClass(org.bukkit.event.Event.class);
++            verify(manager).callEvent(event.capture());
++            var change=(com.gilles_m.rp_professions.event.PlayerProfessionChangeEvent)event.getValue();
++            assertEquals("BLACKSMITH",change.getOldId());assertEquals("FARMER",change.getNewId());assertSame(player,change.getPlayer());
++        }
++    }
++    @Test void sameProfessionAndLevelChangesDoNotReleaseWorkplace() {
++        try(var bukkit=mockStatic(org.bukkit.Bukkit.class)) {
++            var manager=mock(org.bukkit.plugin.PluginManager.class);
++            bukkit.when(org.bukkit.Bukkit::getServer).thenReturn(mock(org.bukkit.Server.class));
++            bukkit.when(org.bukkit.Bukkit::getPluginManager).thenReturn(manager);
++            PlayerManager.getInstance().setProfession(player,profession);
++            PlayerManager.getInstance().setProfessionLevel(player,5);
++            verify(manager,never()).callEvent(any());
++        }
++    }
+ }
+--- a/tests/ShopGuiGuardTest.java
++++ b/tests/ShopGuiGuardTest.java
+@@ -0,0 +1,26 @@
++import com.drun.npcprofessions.shop.*;
++import org.bukkit.*;
++import org.bukkit.entity.Player;
++import org.bukkit.inventory.*;
++import org.bukkit.event.inventory.*;
++import org.junit.jupiter.api.*;
++import org.mockito.MockedStatic;
++import java.util.*;
++import static org.mockito.Mockito.*;
++public class ShopGuiGuardTest {
++    MockedStatic<Bukkit> bukkit;ShopView view;ShopManager manager;Inventory inv;Player player;InventoryClickEvent event;
++    UUID uuid=UUID.randomUUID();
++    @BeforeEach void setup(){
++        bukkit=mockStatic(Bukkit.class);inv=mock(Inventory.class);bukkit.when(()->Bukkit.createInventory(any(InventoryHolder.class),eq(54),anyString())).thenReturn(inv);
++        view=new ShopView(uuid,"npc",ShopView.Mode.BUY,0);manager=mock(ShopManager.class,CALLS_REAL_METHODS);
++        player=mock(Player.class);when(player.getUniqueId()).thenReturn(uuid);event=mock(InventoryClickEvent.class);
++        InventoryView iv=mock(InventoryView.class);when(event.getView()).thenReturn(iv);when(iv.getTopInventory()).thenReturn(inv);when(inv.getHolder()).thenReturn(view);when(event.getWhoClicked()).thenReturn(player);when(event.getClickedInventory()).thenReturn(inv);
++    }
++    @AfterEach void done(){bukkit.close();}
++    @Test void ignoresNumberKeySwap(){when(event.getClick()).thenReturn(ClickType.NUMBER_KEY);manager.click(event);verify(event).setCancelled(true);}
++    @Test void ignoresDoubleClickCollect(){when(event.getClick()).thenReturn(ClickType.DOUBLE_CLICK);manager.click(event);verify(event).setCancelled(true);}
++    @Test void ignoresDropHotkey(){when(event.getClick()).thenReturn(ClickType.DROP);manager.click(event);verify(event).setCancelled(true);}
++    @Test void refusesOtherViewer(){when(player.getUniqueId()).thenReturn(UUID.randomUUID());manager.click(event);verify(event).setCancelled(true);verify(event,never()).getClick();}
++    @Test void honorsEarlierEventCancellation(){when(event.isCancelled()).thenReturn(true);manager.click(event);verify(event).setCancelled(true);verify(event,never()).getClick();}
++    @Test void cancelsDragAcrossShopInventory(){InventoryDragEvent drag=mock(InventoryDragEvent.class);InventoryView actualView=event.getView();when(drag.getView()).thenReturn(actualView);manager.drag(drag);verify(drag).setCancelled(true);}
++}
+--- a/tests/ShopInventoryTest.java
++++ b/tests/ShopInventoryTest.java
+@@ -0,0 +1,25 @@
++import com.drun.npcprofessions.shop.*;
++import org.bukkit.Material;
++import org.bukkit.inventory.*;
++import org.junit.jupiter.api.*;
++import java.util.*;
++import static org.mockito.Mockito.*;
++import static org.junit.jupiter.api.Assertions.*;
++public class ShopInventoryTest {
++    ItemStack unit,other;PlayerInventory inventory;
++    @BeforeEach void setup(){unit=mock(ItemStack.class);other=mock(ItemStack.class);inventory=mock(PlayerInventory.class);when(unit.getMaxStackSize()).thenReturn(64);Material type=mock(Material.class);when(type.isAir()).thenReturn(false);when(unit.getType()).thenReturn(type);when(other.getType()).thenReturn(type);when(other.getMaxStackSize()).thenReturn(64);}
++    @Test void capacityDoesNotMergeDifferentMetadata(){when(other.getAmount()).thenReturn(10);when(other.isSimilar(unit)).thenReturn(false);when(inventory.getStorageContents()).thenReturn(new ItemStack[]{other});assertEquals(0,ItemStorage.capacity(inventory,unit));}
++    @Test void capacityAddsOnlyMatchingFreeStackSpace(){when(other.getAmount()).thenReturn(60);when(other.isSimilar(unit)).thenReturn(true);when(inventory.getStorageContents()).thenReturn(new ItemStack[]{other,null});assertEquals(68,ItemStorage.capacity(inventory,unit));}
++    @Test void unstackableItemsUseIndividualSlots(){when(unit.getMaxStackSize()).thenReturn(1);when(inventory.getStorageContents()).thenReturn(new ItemStack[]{null,null,null});assertEquals(3,ItemStorage.capacity(inventory,unit));}
++    @Test void noRoomPreventsAddCall(){when(inventory.getStorageContents()).thenReturn(new ItemStack[]{other});assertFalse(ItemStorage.give(inventory,unit,1));verify(inventory,never()).addItem(any(ItemStack[].class));}
++    @Test void unexpectedAddLeftoversRestoreOriginalInventory(){
++        when(inventory.getStorageContents()).thenReturn(new ItemStack[]{null});ItemStack clone=mock(ItemStack.class);when(unit.clone()).thenReturn(clone);
++        when(inventory.addItem(any(ItemStack[].class))).thenReturn(new HashMap<>(Map.of(0,clone)));
++        assertFalse(ItemStorage.give(inventory,unit,2));verify(inventory).setStorageContents(argThat(a->a.length==1&&a[0]==null));
++    }
++    @Test void changedStackAmountByBukkitDoesNotLoopGive(){
++        when(inventory.getStorageContents()).thenReturn(new ItemStack[]{null,null});ItemStack clone=mock(ItemStack.class);when(unit.clone()).thenReturn(clone);
++        when(inventory.addItem(any(ItemStack[].class))).thenAnswer(a->{when(clone.getAmount()).thenReturn(0);return new HashMap<Integer,ItemStack>();});
++        assertTrue(ItemStorage.give(inventory,unit,65));verify(inventory,times(2)).addItem(any(ItemStack[].class));
++    }
++}
+--- a/tests/ShopMoneyTest.java
++++ b/tests/ShopMoneyTest.java
+@@ -0,0 +1,11 @@
++import com.drun.npcprofessions.shop.*;
++import org.junit.jupiter.api.*;
++import static org.junit.jupiter.api.Assertions.*;
++public class ShopMoneyTest {
++    @Test void exactDecimals(){assertEquals(1250,Money.parse("12.50",2));assertEquals(1250,Money.parse("12,50",2));assertEquals(1,Money.parse("0.01",2));}
++    @Test void rejectsNonFiniteNegativeAndTooPrecise(){for(String s:new String[]{"NaN","Infinity","-1","0","0.001","1e9","1.234","abc",""})assertThrows(IllegalArgumentException.class,()->Money.parse(s,2),s);}
++    @Test void respectsIntegerCurrency(){assertThrows(IllegalArgumentException.class,()->Money.parse("1.50",0));assertEquals(100,Money.parse("1",0));}
++    @Test void respectsOneDecimalCurrency(){assertThrows(IllegalArgumentException.class,()->Money.parse("1.55",1));assertEquals(150,Money.parse("1.5",1));}
++    @Test void unlimitedPrecisionStillBoundedToCents(){assertEquals(125,Money.parse("1.25",-1));}
++    @Test void boundedPriceAndSafeClickTotal(){assertEquals(Money.MAX_UNIT,Money.parse("1000000000",2));assertThrows(IllegalArgumentException.class,()->Money.parse("1000000001",2));assertTrue(Money.MAX_UNIT*64L < (1L<<53));assertEquals(64000000000d,Money.amount(Money.MAX_UNIT*64L));}
++}
+--- a/tests/ShopStoreTest.java
++++ b/tests/ShopStoreTest.java
+@@ -0,0 +1,35 @@
++import com.drun.npcprofessions.shop.*;
++import org.junit.jupiter.api.*;
++import org.junit.jupiter.api.io.TempDir;
++import java.nio.file.*;
++import java.sql.SQLException;
++import java.util.*;
++import static org.junit.jupiter.api.Assertions.*;
++
++public class ShopStoreTest {
++    @TempDir Path dir; ShopStore store; UUID alice=UUID.randomUUID(),bob=UUID.randomUUID();
++    @BeforeEach void setup() throws Exception {store=new ShopStore(dir.resolve("shops.db"));store.ensureJob("npc1","COOK");store.ensureJob("npc2","COOK");}
++    @AfterEach void end() throws Exception {store.close();}
++    long add(String npc,UUID owner,String fingerprint,int qty) throws Exception {
++        long id=store.itemRow(npc,owner.toString(),fingerprint,new byte[]{1,2,3,4});
++        String op=store.begin("DEPOSIT",owner.toString(),store.stock(id),qty,0,false);store.complete(op,true);return id;
++    }
++    @Test void onlyOneOwnerPerNpc() throws Exception {assertTrue(store.claim("npc1",alice));assertFalse(store.claim("npc1",bob));assertTrue(store.claim("npc1",alice));}
++    @Test void onlyOneNpcPerOwner() throws Exception {assertTrue(store.claim("npc1",alice));assertFalse(store.claim("npc2",alice));assertNull(store.job("npc2").owner());}
++    @Test void occupiedBindingCannotChangeProfession() throws Exception {store.claim("npc1",alice);assertThrows(SQLException.class,()->store.ensureJob("npc1","FARMER"));assertEquals("COOK",store.job("npc1").profession());}
++    @Test void vacantBindingCanChange() throws Exception {store.ensureJob("npc1","FARMER");assertEquals("FARMER",store.job("npc1").profession());}
++    @Test void oldOwnersStockNeverTransfersToNewOwner() throws Exception {store.claim("npc1",alice);long id=add("npc1",alice,"custom-sword",13);store.release(alice);store.claim("npc1",bob);assertTrue(store.stocks("npc1",bob.toString()).isEmpty());assertEquals(id,store.stocks(null,alice.toString()).getFirst().id());assertEquals(13,store.stock(id).quantity());}
++    @Test void metadataBytesRemainIdenticalAfterDatabaseRoundTrip() throws Exception {long id=add("npc1",alice,"pdc",4);assertArrayEquals(new byte[]{1,2,3,4},store.stock(id).item());}
++    @Test void fingerprintsSeparateDifferentItems() throws Exception {add("npc1",alice,"potion-A",3);add("npc1",alice,"potion-B",4);assertEquals(2,store.stocks("npc1",alice.toString()).size());}
++    @Test void repeatDepositAddsNotReplacesAndPreservesPrice() throws Exception {long id=add("npc1",alice,"x",4);store.price(id,alice.toString(),150);assertEquals(id,add("npc1",alice,"x",5));assertEquals(9,store.stock(id).quantity());assertEquals(150,store.stock(id).price());}
++    @Test void reserveImmediatelyRemovesAvailability() throws Exception {long id=add("npc1",alice,"x",5);String op=store.begin("BUY",bob.toString(),store.stock(id),3,300,true);assertEquals(2,store.stock(id).quantity());assertEquals(3,store.operation(op).qty());}
++    @Test void failedReservationRollsBackAndDoesNotJournal() throws Exception {long id=add("npc1",alice,"x",5);assertThrows(SQLException.class,()->store.begin("BUY",bob.toString(),store.stock(id),6,600,true));assertEquals(5,store.stock(id).quantity());assertTrue(store.pending().isEmpty());}
++    @Test void unresolvedOperationBlocksNextTransaction() throws Exception {long id=add("npc1",alice,"x",5);store.begin("BUY",bob.toString(),store.stock(id),1,100,true);assertThrows(SQLException.class,()->store.begin("WITHDRAW",alice.toString(),store.stock(id),1,0,true));assertEquals(4,store.stock(id).quantity());}
++    @Test void refundRestoresReservationExactlyOnce() throws Exception {long id=add("npc1",alice,"x",5);String op=store.begin("BUY",bob.toString(),store.stock(id),2,200,true);store.cancel(op);assertEquals(5,store.stock(id).quantity());assertThrows(SQLException.class,()->store.cancel(op));}
++    @Test void adminCloseDoesNotReAddStock() throws Exception {long id=add("npc1",alice,"x",5);String op=store.begin("BUY",bob.toString(),store.stock(id),2,200,true);store.resolve(op,false,"RESOLVED");assertEquals(3,store.stock(id).quantity());assertTrue(store.pending().isEmpty());}
++    @Test void depositCancelDoesNotCreateGoods() throws Exception {long id=store.itemRow("npc1",alice.toString(),"x",new byte[]{4});String op=store.begin("DEPOSIT",alice.toString(),store.stock(id),8,0,false);store.cancel(op);assertEquals(0,store.stock(id).quantity());}
++    @Test void unfinishedJournalSurvivesRestartAndOwnerPersists() throws Exception {store.claim("npc1",alice);long id=add("npc1",alice,"x",12);String op=store.begin("BUY",bob.toString(),store.stock(id),4,400,true);store.stage(op,"DEPOSITING");store.close();store=new ShopStore(dir.resolve("shops.db"));assertEquals(alice.toString(),store.job("npc1").owner());assertEquals("DEPOSITING",store.operation(op).stage());assertEquals(8,store.stock(id).quantity());assertEquals(1,store.pending().size());}
++    @Test void recoveryMarkerSurvivesRestartAndRequiresExplicitResume() throws Exception {long id=add("npc1",alice,"x",5);store.markFault("simulated failed journal write");store.close();store=new ShopStore(dir.resolve("shops.db"));assertTrue(store.faulted());assertThrows(SQLException.class,()->store.begin("BUY",bob.toString(),store.stock(id),1,100,true));store.resume();assertFalse(store.faulted());}
++    @Test void cannotResumeWithPendingPayments() throws Exception {long id=add("npc1",alice,"x",5);store.begin("BUY",bob.toString(),store.stock(id),1,100,true);assertThrows(IllegalStateException.class,()->store.resume());}
++    @Test void wrongOwnerCannotChangePrice() throws Exception {long id=add("npc1",alice,"x",5);assertThrows(SQLException.class,()->store.price(id,bob.toString(),100));assertEquals(0,store.stock(id).price());}
++}
+--- a/tests/ShopTradeTest.java
++++ b/tests/ShopTradeTest.java
+@@ -0,0 +1,50 @@
++import com.drun.npcprofessions.shop.*;
++import org.junit.jupiter.api.*;
++import org.junit.jupiter.api.io.TempDir;
++import java.nio.file.*;
++import java.util.*;
++import java.util.logging.Logger;
++import static org.junit.jupiter.api.Assertions.*;
++
++public class ShopTradeTest {
++    @TempDir Path dir;ShopStore store;FakeMoney money;TradeEngine engine;long id;
++    UUID buyer=UUID.randomUUID(),owner=UUID.randomUUID();List<String> calls;
++    class FakeMoney implements EconomyPort {
++        boolean enabled=true;int digits=2;double buyerBalance=1000,ownerBalance=0;
++        Result withdraw=Result.SUCCESS,credit=Result.SUCCESS,refund=Result.SUCCESS,reverse=Result.SUCCESS;
++        public boolean available(){return enabled;}public int digits(){return digits;}
++        public double balance(UUID u){return u.equals(buyer)?buyerBalance:ownerBalance;}
++        public Result withdraw(UUID u,long cents){boolean b=u.equals(buyer);Result r=b?withdraw:reverse;calls.add(b?"debitBuyer":"reverseSeller");if(r==Result.SUCCESS){if(b)buyerBalance-=Money.amount(cents);else ownerBalance-=Money.amount(cents);}return r;}
++        public Result deposit(UUID u,long cents){boolean b=u.equals(buyer);Result r=b?refund:credit;calls.add(b?"refundBuyer":"creditSeller");if(r==Result.SUCCESS){if(b)buyerBalance+=Money.amount(cents);else ownerBalance+=Money.amount(cents);}return r;}
++    }
++    @BeforeEach void setup() throws Exception {
++        calls=new ArrayList<>();store=new ShopStore(dir.resolve("db"));store.ensureJob("npc","COOK");store.claim("npc",owner);
++        id=store.itemRow("npc",owner.toString(),"special",new byte[]{1,2});String op=store.begin("DEPOSIT",owner.toString(),store.stock(id),10,0,false);store.complete(op,true);store.price(id,owner.toString(),250);
++        money=new FakeMoney();Logger log=Logger.getAnonymousLogger();log.setUseParentHandlers(false);engine=new TradeEngine(store,money,log);
++    }
++    @AfterEach void done() throws Exception {store.close();}
++    TradeEngine.Delivery delivery(boolean success){return new TradeEngine.Delivery(){public boolean hasRoom(){return true;}public boolean give(){calls.add("deliver");return success;}};}
++    TradeEngine.Outcome buy(int qty,TradeEngine.Delivery d) throws Exception {return engine.buy(buyer,store.stock(id),qty,d);}
++    @Test void paymentBeforeDeliveryAndStockDeducted() throws Exception {assertTrue(buy(3,delivery(true)).success());assertEquals(List.of("debitBuyer","creditSeller","deliver"),calls);assertEquals(992.5,money.buyerBalance);assertEquals(7.5,money.ownerBalance);assertEquals(7,store.stock(id).quantity());assertTrue(store.pending().isEmpty());}
++    @Test void noMoneyNoReservationOrGoods() throws Exception {money.buyerBalance=1;assertFalse(buy(1,delivery(true)).success());assertTrue(calls.isEmpty());assertEquals(10,store.stock(id).quantity());}
++    @Test void missingProviderCannotMakeFreePurchases() throws Exception {money.enabled=false;assertFalse(buy(1,delivery(true)).success());assertTrue(calls.isEmpty());}
++    @Test void noInventorySpaceNoPayment() throws Exception {assertFalse(buy(1,new TradeEngine.Delivery(){public boolean hasRoom(){return false;}public boolean give(){fail();return true;}}).success());assertTrue(calls.isEmpty());}
++    @Test void definiteWithdrawFailureRestoresStock() throws Exception {money.withdraw=EconomyPort.Result.FAILURE;assertFalse(buy(2,delivery(true)).success());assertEquals(List.of("debitBuyer"),calls);assertEquals(10,store.stock(id).quantity());assertTrue(store.pending().isEmpty());}
++    @Test void uncertainWithdrawFreezesWithoutAutomaticRefundOrDelivery() throws Exception {money.withdraw=EconomyPort.Result.UNKNOWN;assertFalse(buy(2,delivery(true)).success());assertEquals(List.of("debitBuyer"),calls);assertEquals(8,store.stock(id).quantity());assertEquals(1,store.pending().size());assertFalse(buy(1,delivery(true)).success());assertEquals(1,calls.size());}
++    @Test void failedSellerCreditRefundsBuyer() throws Exception {money.credit=EconomyPort.Result.FAILURE;assertFalse(buy(2,delivery(true)).success());assertEquals(List.of("debitBuyer","creditSeller","refundBuyer"),calls);assertEquals(1000,money.buyerBalance);assertEquals(10,store.stock(id).quantity());assertTrue(store.pending().isEmpty());}
++    @Test void ambiguousSellerCreditNotRetriedAndNoGoods() throws Exception {money.credit=EconomyPort.Result.UNKNOWN;assertFalse(buy(2,delivery(true)).success());assertEquals(List.of("debitBuyer","creditSeller"),calls);assertEquals(1,store.pending().size());}
++    @Test void refundFailureKeepsReservationForReview() throws Exception {money.credit=EconomyPort.Result.FAILURE;money.refund=EconomyPort.Result.FAILURE;assertFalse(buy(2,delivery(true)).success());assertEquals(8,store.stock(id).quantity());assertEquals(1,store.pending().size());}
++    @Test void inventoryFailureCompensatesSellerAndBuyer() throws Exception {assertFalse(buy(2,delivery(false)).success());assertEquals(List.of("debitBuyer","creditSeller","deliver","reverseSeller","refundBuyer"),calls);assertEquals(1000,money.buyerBalance);assertEquals(0,money.ownerBalance);assertEquals(10,store.stock(id).quantity());}
++    @Test void sellerReversalFailureDoesNotMintRefund() throws Exception {money.reverse=EconomyPort.Result.FAILURE;assertFalse(buy(2,delivery(false)).success());assertFalse(calls.contains("refundBuyer"));assertEquals(1,store.pending().size());}
++    @Test void noSelfPurchase() throws Exception {assertFalse(engine.buy(owner,store.stock(id),1,delivery(true)).success());assertTrue(calls.isEmpty());}
++    @Test void rejectsHugeShiftQuantity() throws Exception {assertFalse(buy(Integer.MAX_VALUE,delivery(true)).success());assertTrue(calls.isEmpty());}
++    @Test void rejectsZeroNegativeQuantity() throws Exception {assertFalse(buy(0,delivery(true)).success());assertFalse(buy(-1,delivery(true)).success());assertTrue(calls.isEmpty());}
++    @Test void doesNotOversellStaleOffer() throws Exception {assertFalse(buy(11,delivery(true)).success());assertTrue(calls.isEmpty());assertEquals(10,store.stock(id).quantity());}
++    @Test void zeroPriceIsNotFreeItem() throws Exception {long unpriced=store.itemRow("npc",owner.toString(),"unpriced",new byte[]{1});assertFalse(engine.buy(buyer,store.stock(unpriced),1,delivery(true)).success());assertTrue(calls.isEmpty());}
++    @Test void providerCurrencyPrecisionRecheckedAtPurchase() throws Exception {money.digits=0;assertFalse(buy(1,delivery(true)).success());assertTrue(calls.isEmpty());}
++    @Test void roomLostAfterEconomyCallbackCausesRefund() throws Exception {
++        TradeEngine.Delivery d=new TradeEngine.Delivery(){int checks=0;public boolean hasRoom(){return ++checks==1;}public boolean give(){fail();return true;}};
++        assertFalse(buy(2,d).success());assertEquals(1000,money.buyerBalance);assertEquals(10,store.stock(id).quantity());
++    }
++    @Test void unexpectedDeliveryExceptionLeavesReviewNotAutomaticReplay() throws Exception {assertFalse(buy(2,new TradeEngine.Delivery(){public boolean hasRoom(){return true;}public boolean give(){throw new IllegalStateException("disconnect");}}).success());assertEquals(1,store.pending().size());assertFalse(calls.contains("refundBuyer"));}
++}
+--- a/tests/VaultBridgeTest.java
++++ b/tests/VaultBridgeTest.java
+@@ -0,0 +1,23 @@
++import com.drun.npcprofessions.shop.*;
++import org.bukkit.*;
++import org.bukkit.plugin.ServicesManager;
++import net.milkbowl.vault.economy.*;
++import org.junit.jupiter.api.*;
++import org.mockito.MockedStatic;
++import java.util.*;
++import static org.mockito.Mockito.*;
++import static org.junit.jupiter.api.Assertions.*;
++public class VaultBridgeTest {
++    MockedStatic<Bukkit> bukkit;Economy provider;ServicesManager services;OfflinePlayer offline;UUID uuid=UUID.randomUUID();VaultEconomy bridge;
++    @BeforeEach void setup(){services=mock(ServicesManager.class);provider=mock(Economy.class);offline=mock(OfflinePlayer.class);bukkit=mockStatic(Bukkit.class);bukkit.when(Bukkit::getServicesManager).thenReturn(services);bukkit.when(()->Bukkit.getOfflinePlayer(uuid)).thenReturn(offline);when(services.load(Economy.class)).thenReturn(provider);when(provider.isEnabled()).thenReturn(true);bridge=new VaultEconomy();}
++    @AfterEach void close(){bukkit.close();}
++    EconomyResponse response(double amount,EconomyResponse.ResponseType type){return new EconomyResponse(amount,100,type,"");}
++    @Test void usesOfflinePlayerUuidApiForSeller(){when(provider.depositPlayer(offline,12.5)).thenReturn(response(12.5,EconomyResponse.ResponseType.SUCCESS));assertEquals(EconomyPort.Result.SUCCESS,bridge.deposit(uuid,1250));verify(provider).depositPlayer(offline,12.5);}
++    @Test void failureDoesNotMasqueradeAsSuccess(){when(provider.withdrawPlayer(offline,12.5)).thenReturn(response(0,EconomyResponse.ResponseType.FAILURE));assertEquals(EconomyPort.Result.FAILURE,bridge.withdraw(uuid,1250));}
++    @Test void thrownExceptionIsAmbiguousNotDefiniteFailure(){when(provider.withdrawPlayer(offline,12.5)).thenThrow(new RuntimeException("db"));assertEquals(EconomyPort.Result.UNKNOWN,bridge.withdraw(uuid,1250));}
++    @Test void wrongSuccessfulAmountIsAmbiguous(){when(provider.withdrawPlayer(offline,12.5)).thenReturn(response(10,EconomyResponse.ResponseType.SUCCESS));assertEquals(EconomyPort.Result.UNKNOWN,bridge.withdraw(uuid,1250));}
++    @Test void nullResponseIsAmbiguous(){assertEquals(EconomyPort.Result.UNKNOWN,bridge.withdraw(uuid,1250));}
++    @Test void resolvesProviderDynamicallyInsteadOfCachingDisabledInstance(){when(services.load(Economy.class)).thenReturn(null);assertFalse(bridge.available());assertEquals(EconomyPort.Result.FAILURE,bridge.deposit(uuid,100));verify(provider,never()).depositPlayer(any(OfflinePlayer.class),anyDouble());}
++    @Test void refusesInvalidBalances(){when(provider.getBalance(offline)).thenReturn(Double.NaN);assertThrows(IllegalStateException.class,()->bridge.balance(uuid));}
++    @Test void transactionDoesNotSwitchToAnotherEconomyMidPayment(){EconomyPort pinned=bridge.snapshot();Economy replacement=mock(Economy.class);when(replacement.isEnabled()).thenReturn(true);when(services.load(Economy.class)).thenReturn(replacement);assertFalse(pinned.available());assertEquals(EconomyPort.Result.FAILURE,pinned.deposit(uuid,100));verify(replacement,never()).depositPlayer(any(OfflinePlayer.class),anyDouble());}
++}
+--- a/tests/test_configs.py
++++ b/tests/test_configs.py
+@@ -50,5 +50,5 @@
+  def test_default_progression_requires_ten_crafts(self):self.assertEqual(self.docs['progression.yml']['crafts-per-level'],10)
+  def test_sidebar_is_enabled_and_compact(self):
+   self.assertIs(self.docs['scoreboard.yml']['enabled'],True);self.assertEqual(self.docs['scoreboard.yml']['bar-segments'],10)
+- def test_sidebar_respects_other_plugins(self):self.assertIs(self.docs['scoreboard.yml']['respect-other-scoreboards'],True)
++ def test_sidebar_takes_sidebar_as_requested(self):self.assertIs(self.docs['scoreboard.yml']['respect-other-scoreboards'],False)
+ if __name__=='__main__': unittest.main(verbosity=2)

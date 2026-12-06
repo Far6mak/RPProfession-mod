@@ -1,0 +1,459 @@
+--- a/ForgeGuard/pom.xml
++++ b/ForgeGuard/pom.xml
+@@ -14,7 +14,7 @@
+         <maven.compiler.release>21</maven.compiler.release>
+         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+         <paper.version>1.21.4-R0.1-SNAPSHOT</paper.version>
+-        <rpp.version>1.7.1-fixed</rpp.version>
++        <rpp.version>1.7.2-sidebar</rpp.version>
+     </properties>
+ 
+     <repositories>
+--- a/NPCProfessions/pom.xml
++++ b/NPCProfessions/pom.xml
+@@ -14,7 +14,7 @@
+         <maven.compiler.release>21</maven.compiler.release>
+         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+         <paper.version>1.21.4-R0.1-SNAPSHOT</paper.version>
+-        <rpp.version>1.7.1-fixed</rpp.version>
++        <rpp.version>1.7.2-sidebar</rpp.version>
+     </properties>
+ 
+     <repositories>
+--- a/RPProfessions-1.7.0/pom.xml
++++ b/RPProfessions-1.7.0/pom.xml
+@@ -6,7 +6,7 @@
+ 
+   <groupId>com.gilles_m</groupId>
+   <artifactId>rp-professions</artifactId>
+-  <version>1.7.1-fixed</version>
++  <version>1.7.2-sidebar</version>
+   <packaging>pom</packaging>
+ 
+   <name>RPProfessions</name>
+--- a/RPProfessions-1.7.0/rp-professions-core/pom.xml
++++ b/RPProfessions-1.7.0/rp-professions-core/pom.xml
+@@ -6,7 +6,7 @@
+     <parent>
+         <groupId>com.gilles_m</groupId>
+         <artifactId>rp-professions</artifactId>
+-        <version>1.7.1-fixed</version>
++        <version>1.7.2-sidebar</version>
+     </parent>
+     <artifactId>rp-professions-core</artifactId>
+ 
+--- a/RPProfessions-1.7.0/rp-professions-core/src/main/java/com/gilles_m/rp_professions/RPProfessions.java
++++ b/RPProfessions-1.7.0/rp-professions-core/src/main/java/com/gilles_m/rp_professions/RPProfessions.java
+@@ -33,6 +33,11 @@
+ 	private ServerVersion serverVersion;
+ 
+ 	@Getter
++	private int craftsPerLevel = 10;
++
++	private com.gilles_m.rp_professions.scoreboard.ProfessionSidebar sidebar;
++
++	@Getter
+ 	private boolean isPaper = false;
+ 
+ 	@Setter
+@@ -59,6 +64,8 @@
+ 		initialize(this);
+ 		installDefaults();
+ 		loadObjects();
++		this.sidebar = new com.gilles_m.rp_professions.scoreboard.ProfessionSidebar(this);
++		this.sidebar.start();
+ 		Bukkit.getServer().getPluginManager().registerEvents(new PlayerListener(), this);
+ 		Bukkit.getServer().getPluginManager().registerEvents(new WorldListener(), this);
+ 		Bukkit.getServer().getPluginManager().registerEvents(new BrewingStandListener(), this);
+@@ -86,7 +93,7 @@
+ 	/** Install only missing configuration resources; never touch player data. */
+ 	private void installDefaults() {
+ 		final String[] defaults = {"professions.yml", "workstations.yml", "categories.yml", "language.yml",
+-				"drops.yml", "effects.yml", "items/ALCHEMIST.yml", "items/BLACKSMITH.yml", "items/COOK.yml",
++				"drops.yml", "effects.yml", "progression.yml", "scoreboard.yml", "items/ALCHEMIST.yml", "items/BLACKSMITH.yml", "items/COOK.yml",
+ 				"items/FARMER.yml", "items/LEATHERWORKER.yml", "items/MASON.yml"};
+ 		for(String name : defaults) {
+ 			java.io.File target = new java.io.File(getDataFolder(), name);
+@@ -102,6 +109,9 @@
+ 	}
+ 
+ 	public void loadObjects() {
++        final var progression = org.bukkit.configuration.file.YamlConfiguration.loadConfiguration(new java.io.File(getDataFolder(), "progression.yml"));
++        this.craftsPerLevel = Math.max(1, Math.min(1000000, progression.getInt("crafts-per-level", 10)));
++        if(this.sidebar != null) this.sidebar.reload();
+ 		this.serverVersion = new ServerVersion();
+ 
+ 		try {
+@@ -124,6 +134,7 @@
+ 
+ 	@Override
+ 	public void onDisable() {
++		if(this.sidebar != null) this.sidebar.stop();
+ 		try {
+ 			PlayerLib.saveAllData();
+ 		} catch (IOException | InvalidConfigurationException exception) {
+--- a/RPProfessions-1.7.0/rp-professions-core/src/main/java/com/gilles_m/rp_professions/loader/StringHolderLoader.java
++++ b/RPProfessions-1.7.0/rp-professions-core/src/main/java/com/gilles_m/rp_professions/loader/StringHolderLoader.java
+@@ -24,6 +24,11 @@
+ 			final File file = FileUtils.getResource(LANGUAGE_FILE_NAME);
+ 			stringHolder = objectMapper.readValue(file, StringHolder.class);
+ 		}
++        // Migrate only the exact old default labels; preserve customized language strings.
++        if("&9Прирост уровня&7: &f%d".equals(stringHolder.craftingHelpLevelGain))
++            stringHolder.craftingHelpLevelGain = "&9Прогресс за крафт&7: &f+%d";
++        else if("&9Level gain&7: &f%d".equals(stringHolder.craftingHelpLevelGain))
++            stringHolder.craftingHelpLevelGain = "&9Craft progress&7: &f+%d";
+ 		objectMapper.writeValue(FileUtils.getResource(LANGUAGE_FILE_NAME, true), stringHolder);
+ 		RPProfessions.getInstance().setStringHolder(stringHolder);
+ 	}
+--- a/RPProfessions-1.7.0/rp-professions-core/src/main/java/com/gilles_m/rp_professions/manager/PlayerManager.java
++++ b/RPProfessions-1.7.0/rp-professions-core/src/main/java/com/gilles_m/rp_professions/manager/PlayerManager.java
+@@ -74,7 +74,7 @@
+ 	}
+ 
+ 	/**
+-	 * Update the player's profession and warn them about new recipes.
++	 * Award profession progress; level-gain is now progress points, not immediate levels.
+ 	 *
+ 	 * @param player the player
+ 	 * @param profession the player's profession
+@@ -87,9 +87,14 @@
+ 		if(craftingRecipe.getMetaData().getLevelGain() <= 0 || playerLevel >= levelCap) {
+ 			return;
+ 		}
+-		final int newLevel = Math.min(playerLevel + craftingRecipe.getMetaData().getLevelGain(), levelCap);
++        final var progress = com.gilles_m.rp_professions.progression.ProgressionRules.advance(
++                playerLevel, getProfessionProgress(player), craftingRecipe.getMetaData().getLevelGain(),
++                RPProfessions.getInstance().getCraftsPerLevel(), levelCap);
++        final int newLevel = progress.level();
++        if(newLevel != playerLevel) setProfessionLevel(player, newLevel);
++        setProfessionProgress(player, progress.points());
++        if(newLevel == playerLevel) return;
+ 
+-		setProfessionLevel(player, newLevel);
+ 		Formatter.tell(player, String.format(RPProfessions.getInstance().getStringHolder().professionLevelUpMessage,
+ 				newLevel, profession.getDisplayName()));
+ 
+@@ -114,18 +119,34 @@
+ 	public void removeProfession(Player player) {
+ 		DataManager.getData(player).removeValue(PlayerTag.PROFESSION);
+ 		DataManager.getData(player).removeValue(PlayerTag.PROFESSION_LEVEL);
++		DataManager.getData(player).removeValue(PlayerTag.PROFESSION_PROGRESS);
+ 	}
+ 
+ 	public void setProfession(Player player, Profession profession) {
+ 		if(getProfession(player).map(current -> !current.getId().equals(profession.getId())).orElse(true)) {
+ 			DataManager.getData(player).removeValue(PlayerTag.PROFESSION_LEVEL);
++			DataManager.getData(player).removeValue(PlayerTag.PROFESSION_PROGRESS);
+ 		}
+ 		DataManager.getData(player).setTagValue(PlayerTag.PROFESSION, profession.getId());
+ 	}
+ 
+ 	public void setProfessionLevel(Player player, final int level) {
+-		DataManager.getData(player).setTagValue(PlayerTag.PROFESSION_LEVEL, level);
++		DataManager.getData(player).setTagValue(PlayerTag.PROFESSION_LEVEL, Math.max(1, level));
++		setProfessionProgress(player, 0);
+ 	}
++
++    public int getProfessionProgress(Player player) {
++        return Math.max(0, DataManager.getData(player).getTagValue(PlayerTag.PROFESSION_PROGRESS, Integer.class, 0));
++    }
++
++    private void setProfessionProgress(Player player, int points) {
++        DataManager.getData(player).setTagValue(PlayerTag.PROFESSION_PROGRESS, Math.max(0, points));
++    }
++
++    public int getMaximumProfessionLevel(Profession profession) {
++        return Math.max(1, CraftingRecipeManager.getInstance().getRecipesFromProfession(profession).stream()
++                .mapToInt(recipe -> recipe.getMetaData().getLevelCap()).max().orElse(1));
++    }
+ 
+ 	public Optional<Profession> getProfession(Player player) {
+ 		if(player == null) {
+--- a/RPProfessions-1.7.0/rp-professions-core/src/main/java/com/gilles_m/rp_professions/object/StringHolder.java
++++ b/RPProfessions-1.7.0/rp-professions-core/src/main/java/com/gilles_m/rp_professions/object/StringHolder.java
+@@ -145,7 +145,7 @@
+ 	public String craftingHelpLevelCap = "&9Level cap&7: &f%d";
+ 
+ 	@JsonProperty("crafting-help-level-gain")
+-	public String craftingHelpLevelGain = "&9Level gain&7: &f%d";
++	public String craftingHelpLevelGain = "&9Craft progress&7: &f+%d";
+ 
+ 	@JsonProperty("allow-multiple")
+ 	public String allowMultiple = "&9Multiple at once&7: %s";
+--- a/RPProfessions-1.7.0/rp-professions-core/src/main/java/com/gilles_m/rp_professions/progression/ProgressionRules.java
++++ b/RPProfessions-1.7.0/rp-professions-core/src/main/java/com/gilles_m/rp_professions/progression/ProgressionRules.java
+@@ -0,0 +1,23 @@
++package com.gilles_m.rp_professions.progression;
++
++/** Bukkit-independent, overflow-safe profession progress calculation. */
++public final class ProgressionRules {
++    private ProgressionRules() {}
++    public record Progress(int level, int points) {}
++    public static Progress advance(int level, int points, int gain, int required, int recipeCap) {
++        level = Math.max(1, level);
++        points = Math.max(0, points);
++        required = Math.max(1, required);
++        if(gain <= 0 || level >= recipeCap) return new Progress(level, points);
++        long total = (long) points + gain;
++        int nextLevel = (int) Math.min((long) recipeCap, (long) level + total / required);
++        int remainder = nextLevel >= recipeCap ? 0 : (int) (total % required);
++        return new Progress(nextLevel, remainder);
++    }
++    public static String bar(int points, int required, int segments) {
++        required = Math.max(1, required);
++        segments = Math.max(1, Math.min(20, segments));
++        int filled = (int) (Math.min((long) required, Math.max(0L, points)) * segments / required);
++        return "&a" + "█".repeat(filled) + "&8" + "█".repeat(segments - filled);
++    }
++}
+--- a/RPProfessions-1.7.0/rp-professions-core/src/main/java/com/gilles_m/rp_professions/scoreboard/ProfessionSidebar.java
++++ b/RPProfessions-1.7.0/rp-professions-core/src/main/java/com/gilles_m/rp_professions/scoreboard/ProfessionSidebar.java
+@@ -0,0 +1,109 @@
++package com.gilles_m.rp_professions.scoreboard;
++
++import com.gilles_m.rp_professions.RPProfessions;
++import com.gilles_m.rp_professions.manager.PlayerManager;
++import io.papermc.paper.scoreboard.numbers.NumberFormat;
++import org.bukkit.ChatColor;
++import org.bukkit.configuration.file.YamlConfiguration;
++import org.bukkit.entity.Player;
++import org.bukkit.event.*;
++import org.bukkit.event.player.PlayerQuitEvent;
++import org.bukkit.scheduler.BukkitTask;
++import org.bukkit.scoreboard.*;
++import java.io.File;
++import java.util.*;
++
++/** A small six-line native SIDEBAR. Never recreates the board each refresh. */
++public final class ProfessionSidebar implements Listener {
++    private final RPProfessions plugin;
++    private final Map<UUID, Session> sessions = new HashMap<>();
++    private BukkitTask task;
++    private boolean respectOthers;
++    private int segments;
++    private String title;
++
++    public ProfessionSidebar(RPProfessions plugin) { this.plugin = plugin; }
++
++    public void start() {
++        var config = YamlConfiguration.loadConfiguration(new File(plugin.getDataFolder(), "scoreboard.yml"));
++        if(!config.getBoolean("enabled", true)) return;
++        respectOthers = config.getBoolean("respect-other-scoreboards", true);
++        segments = Math.max(1, Math.min(20, config.getInt("bar-segments", 10)));
++        title = color(config.getString("title", "&6&lПРОФЕССИИ"));
++        long interval = Math.max(5, Math.min(200, config.getLong("refresh-ticks", 20)));
++        plugin.getServer().getPluginManager().registerEvents(this, plugin);
++        // Join metadata is loaded before the next scheduled refresh.
++        task = plugin.getServer().getScheduler().runTaskTimer(plugin, () -> {
++            for(Player player : plugin.getServer().getOnlinePlayers()) update(player);
++        }, 1L, interval);
++    }
++
++    public void reload() { stop(); start(); }
++
++    public void stop() {
++        if(task != null) { task.cancel(); task = null; }
++        HandlerList.unregisterAll(this);
++        for(var entry : sessions.entrySet()) {
++            Player player = plugin.getServer().getPlayer(entry.getKey());
++            Session session = entry.getValue();
++            if(player != null && player.getScoreboard() == session.board) player.setScoreboard(session.previous);
++        }
++        sessions.clear();
++    }
++
++    @EventHandler public void quit(PlayerQuitEvent event) { sessions.remove(event.getPlayer().getUniqueId()); }
++
++    private void update(Player player) {
++        ScoreboardManager manager = plugin.getServer().getScoreboardManager();
++        if(manager == null) return;
++        Session session = sessions.get(player.getUniqueId());
++        if(session != null && player.getScoreboard() != session.board && respectOthers) {
++            sessions.remove(player.getUniqueId());
++            session = null;
++        }
++        if(session == null) {
++            if(respectOthers && (player.getScoreboard() != manager.getMainScoreboard()
++                    || player.getScoreboard().getObjective(DisplaySlot.SIDEBAR) != null
++                    || !player.getScoreboard().getTeams().isEmpty())) return;
++            session = new Session(manager.getNewScoreboard(), player.getScoreboard(), title);
++            sessions.put(player.getUniqueId(), session);
++            player.setScoreboard(session.board);
++        } else if(player.getScoreboard() != session.board) {
++            player.setScoreboard(session.board);
++        }
++        PlayerManager players = PlayerManager.getInstance();
++        var profession = players.getProfession(player);
++        List<String> lines = profession.map(p -> SidebarText.lines(player.getName(), p.getDisplayName(),
++                players.getProfessionLevel(player), players.getMaximumProfessionLevel(p),
++                players.getProfessionProgress(player), plugin.getCraftsPerLevel(), segments))
++                .orElseGet(() -> SidebarText.lines(player.getName(), null, 1, 1, 0, plugin.getCraftsPerLevel(), segments));
++        session.render(lines);
++    }
++
++    private static String color(String text) { return ChatColor.translateAlternateColorCodes('&', text); }
++
++    private static final class Session {
++        final Scoreboard board, previous;
++        final Team[] teams = new Team[6];
++        final String[] rendered = new String[6];
++        Session(Scoreboard board, Scoreboard previous, String title) {
++            this.board = board; this.previous = previous;
++            Objective objective = board.registerNewObjective("rpp_status", Criteria.DUMMY, title);
++            objective.setDisplaySlot(DisplaySlot.SIDEBAR);
++            // Hide the vanilla red score numbers on modern Paper.
++            objective.numberFormat(NumberFormat.blank());
++            for(int i = 0; i < teams.length; i++) {
++                String entry = ChatColor.values()[i].toString();
++                teams[i] = board.registerNewTeam("rpp_line_" + i);
++                teams[i].addEntry(entry);
++                objective.getScore(entry).setScore(teams.length - i);
++            }
++        }
++        void render(List<String> lines) {
++            for(int i = 0; i < teams.length; i++) {
++                String line = color(lines.get(i));
++                if(!line.equals(rendered[i])) { teams[i].setPrefix(line); rendered[i] = line; }
++            }
++        }
++    }
++}
+--- a/RPProfessions-1.7.0/rp-professions-core/src/main/java/com/gilles_m/rp_professions/scoreboard/SidebarText.java
++++ b/RPProfessions-1.7.0/rp-professions-core/src/main/java/com/gilles_m/rp_professions/scoreboard/SidebarText.java
+@@ -0,0 +1,27 @@
++package com.gilles_m.rp_professions.scoreboard;
++
++import com.gilles_m.rp_professions.progression.ProgressionRules;
++import java.util.List;
++
++/** Pure text rendering, shared with regression tests. */
++public final class SidebarText {
++    private SidebarText() {}
++    public static List<String> lines(String name, String profession, int level, int maximum,
++                                     int points, int required, int segments) {
++        if(profession == null) return List.of(
++                "&7Ник: &f" + name, "&7Профессия: &8не выбрана", "&7Уровень: &8—", " ",
++                "&eВыберите профессию у NPC", "&8Прогресс пока недоступен");
++        maximum = Math.max(1, maximum);
++        level = Math.max(1, level);
++        if(level >= maximum) return List.of(
++                "&7Ник: &f" + name, "&7Профессия: &f" + profession, "&7Уровень: &a" + level, " ",
++                "&6Максимальный уровень", ProgressionRules.bar(1, 1, segments) + " &6100%");
++        required = Math.max(1, required);
++        points = Math.max(0, Math.min(required, points));
++        int percent = (int) ((long) points * 100 / required);
++        return List.of("&7Ник: &f" + name, "&7Профессия: &f" + profession,
++                "&7Уровень: &a" + level + " &8→ &7" + (level + 1), " ",
++                "&7Прогресс: &f" + points + "/" + required,
++                ProgressionRules.bar(points, required, segments) + " &f" + percent + "%");
++    }
++}
+--- a/RPProfessions-1.7.0/rp-professions-dist/pom.xml
++++ b/RPProfessions-1.7.0/rp-professions-dist/pom.xml
+@@ -6,10 +6,10 @@
+     <parent>
+         <groupId>com.gilles_m</groupId>
+         <artifactId>rp-professions</artifactId>
+-        <version>1.7.1-fixed</version>
++        <version>1.7.2-sidebar</version>
+     </parent>
+     <artifactId>rp-professions-dist</artifactId>
+-    <version>1.7.1-fixed</version>
++    <version>1.7.2-sidebar</version>
+     <packaging>jar</packaging>
+     <name>RPProfessions</name>
+ 
+--- a/RPProfessions-1.7.0/rp-professions-dist/src/main/resources/defaults/language.yml
++++ b/RPProfessions-1.7.0/rp-professions-dist/src/main/resources/defaults/language.yml
+@@ -60,7 +60,7 @@
+ crafting-help-simple: "&fОбычный"
+ crafting-help-required-level: "&9Требуемый уровень&7: &f%d"
+ crafting-help-level-cap: "&9Максимальный уровень&7: &f%d"
+-crafting-help-level-gain: "&9Прирост уровня&7: &f%d"
++crafting-help-level-gain: "&9Прогресс за крафт&7: &f+%d"
+ allow-multiple: "&9Крафт пачкой&7: %s"
+ allow-multiple-yes: "&fДа"
+ allow-multiple-no: "&fНет"
+--- a/RPProfessions-1.7.0/rp-professions-dist/src/main/resources/defaults/progression.yml
++++ b/RPProfessions-1.7.0/rp-professions-dist/src/main/resources/defaults/progression.yml
+@@ -0,0 +1,5 @@
++# Успешных крафтов на один уровень, если у рецепта level-gain: 1.
++# level-gain теперь означает очки прогресса, а не мгновенные уровни.
++# Один рецепт с результатом из нескольких предметов считается одним крафтом.
++# Для пакетного изготовления учитывается число выполнений рецепта.
++crafts-per-level: 10
+--- a/RPProfessions-1.7.0/rp-professions-dist/src/main/resources/defaults/scoreboard.yml
++++ b/RPProfessions-1.7.0/rp-professions-dist/src/main/resources/defaults/scoreboard.yml
+@@ -0,0 +1,7 @@
++enabled: true
++title: "&6&lПРОФЕССИИ"
++# Обновление раз в секунду; без пересоздания панели на каждом обновлении.
++refresh-ticks: 20
++bar-segments: 10
++# Не вытеснять скорборд другого плагина. Minecraft показывает одну боковую панель.
++respect-other-scoreboards: true
+--- a/RPProfessions-1.7.0/rp-professions-v1_18_r1/pom.xml
++++ b/RPProfessions-1.7.0/rp-professions-v1_18_r1/pom.xml
+@@ -6,7 +6,7 @@
+     <parent>
+         <groupId>com.gilles_m</groupId>
+         <artifactId>rp-professions</artifactId>
+-        <version>1.7.1-fixed</version>
++        <version>1.7.2-sidebar</version>
+     </parent>
+     <artifactId>rp-professions-v1_18_r1</artifactId>
+ 
+--- a/RPProfessions-1.7.0/rp-professions-v1_21_r1/pom.xml
++++ b/RPProfessions-1.7.0/rp-professions-v1_21_r1/pom.xml
+@@ -6,7 +6,7 @@
+     <parent>
+         <groupId>com.gilles_m</groupId>
+         <artifactId>rp-professions</artifactId>
+-        <version>1.7.1-fixed</version>
++        <version>1.7.2-sidebar</version>
+     </parent>
+     <artifactId>rp-professions-v1_21_r1</artifactId>
+ 
+--- a/libs/spigot-simple-libs/player-lib/src/main/java/com/github/spigot_gillesm/player_lib/PlayerTag.java
++++ b/libs/spigot-simple-libs/player-lib/src/main/java/com/github/spigot_gillesm/player_lib/PlayerTag.java
+@@ -37,7 +37,9 @@
+ 
+ 	WORLDS(true),
+ 
+-	PARTY(true);
++	PARTY(true),
++
++	PROFESSION_PROGRESS(true);
+ 
+ 	@Setter
+ 	private boolean saveOnQuit = false;
+--- a/server-configs/RPProfessions/language.yml
++++ b/server-configs/RPProfessions/language.yml
+@@ -60,7 +60,7 @@
+ crafting-help-simple: "&fОбычный"
+ crafting-help-required-level: "&9Требуемый уровень&7: &f%d"
+ crafting-help-level-cap: "&9Максимальный уровень&7: &f%d"
+-crafting-help-level-gain: "&9Прирост уровня&7: &f%d"
++crafting-help-level-gain: "&9Прогресс за крафт&7: &f+%d"
+ allow-multiple: "&9Крафт пачкой&7: %s"
+ allow-multiple-yes: "&fДа"
+ allow-multiple-no: "&fНет"
+--- a/server-configs/RPProfessions/progression.yml
++++ b/server-configs/RPProfessions/progression.yml
+@@ -0,0 +1,5 @@
++# Успешных крафтов на один уровень, если у рецепта level-gain: 1.
++# level-gain теперь означает очки прогресса, а не мгновенные уровни.
++# Один рецепт с результатом из нескольких предметов считается одним крафтом.
++# Для пакетного изготовления учитывается число выполнений рецепта.
++crafts-per-level: 10
+--- a/server-configs/RPProfessions/scoreboard.yml
++++ b/server-configs/RPProfessions/scoreboard.yml
+@@ -0,0 +1,7 @@
++enabled: true
++title: "&6&lПРОФЕССИИ"
++# Обновление раз в секунду; без пересоздания панели на каждом обновлении.
++refresh-ticks: 20
++bar-segments: 10
++# Не вытеснять скорборд другого плагина. Minecraft показывает одну боковую панель.
++respect-other-scoreboards: true

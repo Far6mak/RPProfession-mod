@@ -1,0 +1,512 @@
+--- a/NPCProfessions/pom.xml
++++ b/NPCProfessions/pom.xml
+@@ -6,7 +6,7 @@
+ 
+     <groupId>com.drun</groupId>
+     <artifactId>NPCProfessions</artifactId>
+-    <version>1.4.0-housing</version>
++    <version>1.4.1-auto-housing</version>
+     <packaging>jar</packaging>
+     <name>NPCProfessions</name>
+ 
+--- a/NPCProfessions/src/main/java/com/drun/npcprofessions/housing/ArmRentalGateway.java
++++ b/NPCProfessions/src/main/java/com/drun/npcprofessions/housing/ArmRentalGateway.java
+@@ -3,6 +3,7 @@
+ import net.alex9849.arm.regions.*;
+ import org.bukkit.Bukkit;
+ import org.bukkit.entity.Player;
++import java.util.*;
+ /** ARM owns all money, owners and expiry. Never debit Vault a second time here. */
+ public final class ArmRentalGateway implements RentalGateway {
+     private AdvancedRegionMarket arm(){
+@@ -18,6 +19,23 @@
+         try{return new RentalOffer(entry,rent.getPricePerPeriod(),rent.getExtendTime(),rent.getMaxExtendTime(),rent);}
+         catch(IllegalArgumentException invalid){return null;}
+     }
++    /** Includes occupied RENTs for catalogue administration; quote() controls availability and terms. */
++    public List<HousingEntry> discover(AutoCategories rules){
++        AdvancedRegionMarket api=arm();if(api==null||!rules.enabled())return List.of();
++        Map<String,HousingEntry> result=new TreeMap<>();
++        Set<Region> seen=Collections.newSetFromMap(new IdentityHashMap<Region,Boolean>());
++        for(Region region:api.getRegionManager())collect(region,rules,result,seen);
++        return List.copyOf(result.values());
++    }
++    private void collect(Region region,AutoCategories rules,Map<String,HousingEntry> result,Set<Region> seen){
++        if(region==null||!seen.add(region))return;
++        if(region instanceof RentRegion&&region.getRegionworld()!=null&&region.getRegion()!=null){
++            var entry=rules.entry(region.getRegionworld().getName(),region.getRegion().getId());
++            if(entry!=null)result.put(entry.key(),entry);
++        }
++        var children=region.getSubregions();
++        if(children!=null)for(Region child:children)collect(child,rules,result,seen);
++    }
+     public boolean rent(Player player,RentalOffer offer) throws Exception {
+         if(!player.hasPermission("arm.member.buy"))throw new IllegalStateException("Нет разрешения arm.member.buy на оформление аренды.");
+         RentalOffer current=quote(offer.entry());
+--- a/NPCProfessions/src/main/java/com/drun/npcprofessions/housing/AutoCategories.java
++++ b/NPCProfessions/src/main/java/com/drun/npcprofessions/housing/AutoCategories.java
+@@ -0,0 +1,72 @@
++package com.drun.npcprofessions.housing;
++
++import org.bukkit.configuration.file.YamlConfiguration;
++import java.util.*;
++
++/** Immutable prefix policy. Missing settings enable the documented defaults, without rewriting old files. */
++public final class AutoCategories {
++    private final boolean enabled;
++    private final Map<String,List<String>> prefixes;
++    private final Set<String> excluded;
++    public AutoCategories(boolean enabled,Map<String,List<String>> rules,Collection<String> excluded){
++        this.enabled=enabled;
++        Map<String,List<String>> copy=new LinkedHashMap<>();Map<String,String> owners=new HashMap<>();
++        for(String category:List.of("houses","rooms")){
++            var clean=new LinkedHashSet<String>();
++            for(String prefix:rules.getOrDefault(category,List.of())){
++                if(prefix==null||!prefix.matches("[A-Za-z0-9_-]+"))throw new IllegalArgumentException("Префикс должен быть непустым ID-префиксом без пробелов: "+prefix);
++                prefix=prefix.toLowerCase(Locale.ROOT);
++                String owner=owners.putIfAbsent(prefix,category);
++                if(owner!=null&&!owner.equals(category))throw new IllegalArgumentException("Одинаковый префикс в двух категориях: "+prefix);
++                clean.add(prefix);
++            }
++            copy.put(category,List.copyOf(clean));
++        }
++        this.prefixes=Collections.unmodifiableMap(copy);
++        Set<String> skip=new HashSet<>();
++        for(String key:excluded){
++            if(key==null)throw new IllegalArgumentException("Пустое исключение авто-каталога");
++            int slash=key.lastIndexOf('/');
++            if(slash<=0||!key.substring(slash+1).matches("[A-Za-z0-9_-]+"))throw new IllegalArgumentException("Исключение должно иметь вид world/region: "+key);
++            skip.add(key.toLowerCase(Locale.ROOT));
++        }
++        this.excluded=Set.copyOf(skip);
++    }
++    public boolean enabled(){return enabled;}
++    public static AutoCategories read(YamlConfiguration config){
++        if(config.contains("auto-categories")&&!config.isConfigurationSection("auto-categories"))throw new IllegalArgumentException("auto-categories должен быть разделом YAML");
++        String base="auto-categories.";
++        if(config.contains(base+"enabled")&&!config.isBoolean(base+"enabled"))throw new IllegalArgumentException("auto-categories.enabled: нужно true или false");
++        for(String category:List.of("houses","rooms"))if(config.contains(base+category)&&!config.isConfigurationSection(base+category))throw new IllegalArgumentException(base+category+": нужен раздел YAML");
++        Map<String,List<String>> rules=new LinkedHashMap<>();
++        rules.put("houses",strings(config,base+"houses.prefixes",List.of("house_")));
++        rules.put("rooms",strings(config,base+"rooms.prefixes",List.of("room_")));
++        return new AutoCategories(config.getBoolean(base+"enabled",true),rules,strings(config,base+"excluded-regions",List.of()));
++    }
++    private static List<String> strings(YamlConfiguration config,String path,List<String> fallback){
++        if(!config.contains(path))return fallback;
++        if(!config.isList(path))throw new IllegalArgumentException(path+": нужен список строк");
++        List<String> result=new ArrayList<>();
++        for(Object item:config.getList(path,List.of())){if(!(item instanceof String s))throw new IllegalArgumentException(path+": нужен список строк");result.add(s);}
++        return result;
++    }
++    public HousingEntry entry(String world,String region){
++        if(!enabled||world==null||world.isBlank()||region==null||!region.matches("[A-Za-z0-9_-]+"))return null;
++        String id=region.toLowerCase(Locale.ROOT);
++        if(excluded.contains(world.toLowerCase(Locale.ROOT)+"/"+id))return null;
++        String matched=null;int length=-1;
++        for(var rule:prefixes.entrySet())for(String prefix:rule.getValue())if(id.startsWith(prefix)&&prefix.length()>length){matched=rule.getKey();length=prefix.length();}
++        return matched==null?null:new HousingEntry(world,region,matched,region,List.of());
++    }
++    /** Manual entries win by world/ID, including category, name and description. */
++    public List<HousingEntry> merge(List<HousingEntry> manual,List<HousingEntry> discovered){
++        Map<String,HousingEntry> result=new LinkedHashMap<>();
++        for(var entry:manual)result.put(entry.key(),entry);
++        if(enabled){
++            var sorted=new TreeMap<String,HousingEntry>();
++            for(var candidate:discovered){var entry=entry(candidate.world(),candidate.region());if(entry!=null)sorted.put(entry.key(),entry);}
++            sorted.forEach(result::putIfAbsent);
++        }
++        return List.copyOf(result.values());
++    }
++}
+--- a/NPCProfessions/src/main/java/com/drun/npcprofessions/housing/HousingManager.java
++++ b/NPCProfessions/src/main/java/com/drun/npcprofessions/housing/HousingManager.java
+@@ -23,6 +23,7 @@
+     private final File file;
+     private YamlConfiguration config;
+     private List<HousingEntry> entries=List.of();
++    private AutoCategories autoCategories;
+     private UUID npc;
+     private boolean enabled,onlyRent;
+     private long epoch;
+@@ -55,6 +56,7 @@
+                 if(!keys.add(entry.key()))throw new IllegalArgumentException("Повтор региона: "+entry.key());parsed.add(entry);
+             }
+             String id=loaded.getString("npc-uuid","");if(!id.isBlank())npc=UUID.fromString(id);
++            autoCategories=AutoCategories.read(loaded);
+             entries=List.copyOf(parsed);config=loaded;onlyRent=loaded.getBoolean("rental-only",true);enabled=loaded.getBoolean("enabled",true);
+             connect();
+             long ticks=Math.max(10,Math.min(200,loaded.getLong("refresh-ticks",20)));
+@@ -74,7 +76,15 @@
+     public boolean handles(UUID id){return enabled&&npc!=null&&npc.equals(id);}
+     public boolean ready(){return enabled&&gateway!=null&&gateway.ready();}
+     public boolean rentalOnly(){return ready()&&onlyRent;}
+-    public RentalOffer quote(HousingEntry entry){return ready()?gateway.quote(entry):null;}
++    public RentalOffer quote(HousingEntry entry){return ready()&&isCatalogEntry(entry)?gateway.quote(entry):null;}
++    private boolean isCatalogEntry(HousingEntry entry){
++        for(var manual:entries)if(manual.key().equals(entry.key()))return manual.equals(entry);
++        return autoCategories!=null&&entry.equals(autoCategories.entry(entry.world(),entry.region()));
++    }
++    private List<HousingEntry> catalogue(){
++        if(autoCategories==null||!autoCategories.enabled()||!ready())return entries;
++        return autoCategories.merge(entries,gateway.discover(autoCategories));
++    }
+     public RentalOffer expected(UUID viewer){return expected.get(viewer);}
+     private String category(String id){return config.getString("categories."+id+".name",id.equals("houses")?"Частные дома":"Комнаты в общежитии");}
+     private static String color(String s){return ChatColor.translateAlternateColorCodes('&',s);}
+@@ -93,7 +103,7 @@
+     }
+     private List<RentalOffer> available(String category){
+         List<RentalOffer> result=new ArrayList<>();
+-        for(var e:entries)if(e.category().equals(category)){var offer=quote(e);if(offer!=null)result.add(offer);}
++        for(var e:catalogue())if(e.category().equals(category)){var offer=quote(e);if(offer!=null)result.add(offer);}
+         return result;
+     }
+     private void openList(Player p,String category,int page){
+@@ -154,7 +164,7 @@
+     private void confirm(Player p,HousingView v){
+         access(p);
+         if(System.currentTimeMillis()>v.expires)throw new IllegalStateException("Подтверждение истекло. Выберите жильё заново.");
+-        if(!entries.contains(v.offer.entry())||!v.offer.sameTerms(quote(v.offer.entry())))throw new IllegalStateException("Объект занят или условия изменились. Деньги не списаны этим меню.");
++        if(!isCatalogEntry(v.offer.entry())||!v.offer.sameTerms(quote(v.offer.entry())))throw new IllegalStateException("Объект занят или условия изменились. Деньги не списаны этим меню.");
+         p.closeInventory();expected.put(p.getUniqueId(),v.offer);
+         try{
+             if(gateway.rent(p,v.offer))p.sendMessage("§aАренда оформлена: "+v.offer.entry().name()+" §7на "+RentalOffer.duration(v.offer.period()));
+@@ -197,7 +207,7 @@
+         try{
+             if(args.length==1&&args[0].equalsIgnoreCase("reload")){if(!reload())throw new IllegalStateException("Ошибка housing.yml: проверьте лог. Файл не перезаписан.");sender.sendMessage("§aНастройки аренды обновлены.");return true;}
+             if(args.length==1&&args[0].equalsIgnoreCase("preview")&&sender instanceof Player p){openRoot(p);return true;}
+-            if(args.length==1&&args[0].equalsIgnoreCase("status")){sender.sendMessage("§eАренда: "+(ready()?"ARM подключён":"недоступна")+"; NPC UUID: "+(npc==null?"не назначен":npc)+"; объектов: "+entries.size()+"; rental-only: "+onlyRent);return true;}
++            if(args.length==1&&args[0].equalsIgnoreCase("status")){sender.sendMessage("§eАренда: "+(ready()?"ARM подключён":"недоступна")+"; NPC UUID: "+(npc==null?"не назначен":npc)+"; ручных: "+entries.size()+"; авто: "+(autoCategories!=null&&autoCategories.enabled())+"; всего в каталоге: "+catalogue().size()+"; rental-only: "+onlyRent);return true;}
+             if(args.length==2&&args[0].equalsIgnoreCase("bind")){
+                 var selected=CitizensAPI.getNPCRegistry().getById(Integer.parseInt(args[1]));if(selected==null)throw new IllegalArgumentException("NPC с таким ID не найден.");
+                 if(plugin.isProfessionNpc(selected))throw new IllegalArgumentException("Этот NPC уже связан с профессией/магазином. Создайте отдельного распорядителя.");
+@@ -206,14 +216,17 @@
+             if(args.length>=4&&args[0].equalsIgnoreCase("add")){
+                 var entry=new HousingEntry(args[2],args[3],args[1],args.length>4?String.join(" ",Arrays.copyOfRange(args,4,args.length)):args[3],List.of());
+                 if(!ready())throw new IllegalStateException("ARM 3.5.5 должен быть включён.");
+-                if(quote(entry)==null)throw new IllegalArgumentException("Не найден свободный RENT-регион с корректными ценой и сроком. SELL/CONTRACT не принимаются.");
++                if(gateway.quote(entry)==null)throw new IllegalArgumentException("Не найден свободный RENT-регион с корректными ценой и сроком. SELL/CONTRACT не принимаются.");
+                 if(entries.stream().anyMatch(e->e.key().equals(entry.key())))throw new IllegalArgumentException("Регион уже добавлен в каталог.");
+-                edit(c->{var list=new ArrayList<>(c.getMapList("regions"));Map<String,Object> row=new LinkedHashMap<>();row.put("world",entry.world());row.put("region",entry.region());row.put("category",entry.category());row.put("name",entry.name());row.put("description",entry.description());list.add(row);c.set("regions",list);});sender.sendMessage("§aВ каталог добавлено: "+entry.name());return true;
++                edit(c->{var list=new ArrayList<>(c.getMapList("regions"));Map<String,Object> row=new LinkedHashMap<>();row.put("world",entry.world());row.put("region",entry.region());row.put("category",entry.category());row.put("name",entry.name());row.put("description",entry.description());list.add(row);c.set("regions",list);
++                    var excluded=new ArrayList<>(c.getStringList("auto-categories.excluded-regions"));excluded.removeIf(key->key.equalsIgnoreCase(entry.key()));c.set("auto-categories.excluded-regions",excluded);});sender.sendMessage("§aВ каталог добавлено: "+entry.name());return true;
+             }
+             if(args.length==3&&args[0].equalsIgnoreCase("remove")){
+                 var probe=new HousingEntry(args[1],args[2],"houses",args[2],List.of());
+-                if(entries.stream().noneMatch(e->e.key().equals(probe.key())))throw new IllegalArgumentException("Регион отсутствует в каталоге.");
+-                edit(c->{var list=new ArrayList<>(c.getMapList("regions"));list.removeIf(m->String.valueOf(m.get("world")).equalsIgnoreCase(args[1])&&String.valueOf(m.get("region")).equalsIgnoreCase(args[2]));c.set("regions",list);});sender.sendMessage("§aРегион убран только из каталога NPC; данные ARM сохранены.");return true;
++                if(catalogue().stream().noneMatch(e->e.key().equals(probe.key())))throw new IllegalArgumentException("Регион отсутствует в каталоге.");
++                edit(c->{var list=new ArrayList<>(c.getMapList("regions"));list.removeIf(m->String.valueOf(m.get("world")).equalsIgnoreCase(args[1])&&String.valueOf(m.get("region")).equalsIgnoreCase(args[2]));c.set("regions",list);
++                    var excluded=new ArrayList<>(c.getStringList("auto-categories.excluded-regions"));if(excluded.stream().noneMatch(key->key.equalsIgnoreCase(probe.key())))excluded.add(probe.key());c.set("auto-categories.excluded-regions",excluded);
++                });sender.sendMessage("§aРегион убран только из каталога NPC; данные ARM сохранены.");return true;
+             }
+             sender.sendMessage("§e/rpphousing bind <NPC_ID> | add <houses|rooms> <world> <region> [название] | remove <world> <region> | preview | status | reload");
+         }catch(Exception|LinkageError e){error(sender,e);}
+--- a/NPCProfessions/src/main/java/com/drun/npcprofessions/housing/RentalGateway.java
++++ b/NPCProfessions/src/main/java/com/drun/npcprofessions/housing/RentalGateway.java
+@@ -3,5 +3,6 @@
+ public interface RentalGateway {
+     boolean ready();
+     RentalOffer quote(HousingEntry entry);
++    default java.util.List<HousingEntry> discover(AutoCategories rules){return java.util.List.of();}
+     boolean rent(Player player,RentalOffer offer) throws Exception;
+ }
+--- a/NPCProfessions/src/main/resources/housing.yml
++++ b/NPCProfessions/src/main/resources/housing.yml
+@@ -8,11 +8,22 @@
+ npc-uuid: ""
+ title: "&6Городское жильё"
+ refresh-ticks: 20
++# В старом конфиге без этого раздела действуют те же настройки по умолчанию.
++# Только начало ID, без учёта регистра; при пересечении выигрывает самый длинный префикс.
++auto-categories:
++  enabled: true
++  houses:
++    prefixes: [house_]
++  rooms:
++    prefixes: [room_]
++  # /rpphousing remove добавляет сюда world/region, не удаляя регион ARM.
++  excluded-regions: []
+ categories:
+   houses:
+     name: "Частные дома"
+   rooms:
+     name: "Комнаты в общежитии"
++# Ручные записи необязательны; при совпадении мир/ID они важнее автоматических.
+ # Каждый объект должен УЖЕ существовать в ARM как RENT, не SELL и не CONTRACT.
+ # Цена, срок и максимальная предоплата читаются из ARM, не из этого файла.
+ # Пример записи (раскомментировать только для реального арендного региона):
+--- a/README.md
++++ b/README.md
+@@ -1,3 +1,7 @@
++# Последнее обновление: автоматические категории жилья
++
++Актуальная инструкция: UPDATE_AUTO_HOUSING_RU.md. Проверки: TEST_AUTO_HOUSING_RU.md. Остальные инструкции ниже сохранены как история предыдущих этапов.
++
+ # Последнее обновление: городской распорядитель жилья
+ 
+ Актуальная установка: UPDATE_HOUSING_RU.md. Проверки: TEST_HOUSING_RU.md. Ниже сохранена документация предыдущих этапов.
+--- a/TEST_AUTO_HOUSING_RU.md
++++ b/TEST_AUTO_HOUSING_RU.md
+@@ -0,0 +1,15 @@
++# Проверки автоматического каталога
++
++Сборка: JAVA_HOME=/path/to/jdk21 python build_patch.py
++Лог: reports/auto-housing-build.log.
++
++Новые проверки:
++- 20 тестов правил AutoCategories: старый конфиг, регистр, префиксы вместо подстрок, разные миры, исключения, несколько префиксов, длиннейшее совпадение, неоднозначность, неверные YAML-типы, пустые правила, сортировка и приоритет ручных записей.
++- 5 тестов обнаружения ARM: все миры, только RENT, подрегионы, защита от циклов/дублей, занятые регионы и их фильтрация, добавление/удаление без reload. Методы изменения ARM не вызываются.
++- 3 теста подтверждения: авто-запись без ручного списка может быть арендована; ручное переопределение или изменение правила делает старое авто-подтверждение недействительным.
++- 4 теста каталога и команд: старый конфиг показывает свободные авто-объекты без записи в regions; занятие/освобождение отражается при следующем чтении; remove сохраняет исключение; ручной add переопределяет имя и убирает исключение; выключенный авто-режим не сканирует ARM.
++- 1 дополнительный тест конфигурации по умолчанию.
++
++Все прежние тесты аренды, защиты GUI, профессий, складов, транзакций, валюты и скорборда сохранены. Новые интеграционные проверки используют mock Bukkit/ARM, прежние складские — настоящую временную SQLite. Проверка живого сервера, клиента, фактических WorldGuard-владений и денежных операций после установки обязательна.
++
++Итог: 218 Java-тестов и 24 теста конфигураций прошли, ошибок нет.
+--- a/UPDATE_AUTO_HOUSING_RU.md
++++ b/UPDATE_AUTO_HOUSING_RU.md
+@@ -0,0 +1,87 @@
++# Автоматический каталог аренды — NPCProfessions 1.4.1-auto-housing
++
++Paper 1.21.4 / Java 21 / AdvancedRegionMarket 3.5.5. Это обновление предыдущей сборки с NPC-распорядителем.
++
++## Что изменилось
++
++Распорядитель сам находит регионы, уже зарегистрированные в ARM:
++- ID начинается на house_ → «Частные дома»;
++- ID начинается на room_ → «Комнаты в общежитии».
++
++Например: house_1, house_02, room_1. Регистр не важен: HOUSE_1 тоже распознаётся. Проверяется начало ID, НЕ наличие подстроки: warehouse_1 и big_house_1 в дома не попадут. Учитывается технический ID региона WorldGuard/ARM, не имя NPC и не текст таблички.
++
++Только RENT: SELL и CONTRACT не включаются. Цена и сроки читаются из ARM. Занятые, защищённые и предложения с некорректными условиями скрыты. Когда ARM освобождает объект, он вновь становится видимым.
++
++Новые подходящие RENT подхватываются при открытии/обновлении списка без /rpphousing add и без reload. При стандартном refresh-ticks: 20 открытый список обновляется примерно раз в секунду. Поиск охватывает регионы ARM всех загруженных миров и их подрегионы; одинаковые ID в разных мирах различаются. Обычные WorldGuard-регионы, не зарегистрированные в ARM, автоматически в аренду не превращаются.
++
++Автоматическая запись по умолчанию показывает ID как название (например house_1). Для красивого названия и описания можно сохранить ручную запись. Авто-записи сортируются по ключу мир/ID текстовым порядком, ручные идут раньше в заданном порядке.
++
++## Настройки
++
++В существующем housing.yml без нового раздела уже действуют эти значения. Сам файл при обновлении не перезаписывается.
++
++```yaml
++auto-categories:
++  enabled: true
++  houses:
++    prefixes: [house_]
++  rooms:
++    prefixes: [room_]
++  excluded-regions: []
++```
++
++Можно задать несколько префиксов, например houses.prefixes: [house_, cottage_]. После изменения правил выполнить /rpphousing reload. При пересечении разных префиксов выигрывает самый длинный. Одинаковый префикс в обеих категориях запрещён как неоднозначный. Пустой список префиксов выключает автоподбор только этой категории. auto-categories.enabled: false возвращает прежний ручной каталог.
++
++Ручной список regions сохраняется. Для совпадения мир/ID ручная запись важнее автоматической: её категория, название и описание не теряются, дубль не создаётся. Поэтому старые вручную добавленные house_1 могут оставаться в вашей прежней категории, даже если префикс указывает другую. Чтобы применять автоматическую категорию вместо ручной, отредактируйте список regions в конфиге и выполните reload.
++
++## Исключения и старые команды
++
++/rpphousing remove world house_1 теперь удаляет ручную запись (если была) и добавляет world/house_1 в auto-categories.excluded-regions. Объект не вернётся при автоматическом сканировании; данные ARM/WG, арендаторы и деньги не меняются. Команда работает и для занятого автоматически найденного RENT, хотя он не показан игрокам.
++
++Чтобы вернуть автоматический объект, убрать его ключ из excluded-regions и выполнить /rpphousing reload. Чтобы вернуть его с красивым названием, можно использовать /rpphousing add: явное ручное добавление свободного RENT убирает соответствующее автоматическое исключение.
++
++Пример ручного оформления уже найденного объекта:
++
++```text
++/rpphousing add houses world house_1 Дом у кузницы
++```
++
++Существующий запрет постоянной покупки, проверки подтверждения, защита от двойного клика, права и лимиты ARM сохраняются. Изменение правил/ручной записи при reload аннулирует старое подтверждение.
++
++## Установка
++
++1. Полностью остановить сервер и сделать резервную копию plugins/NPCProfessions и данных ARM/Vault.
++2. Удалить ТОЛЬКО старый JAR NPCProfessions и установить NPCProfessions-1.4.1-auto-housing.jar из архива.
++3. Основной RPProfessions-1.7.4-runes.jar включён для полноты, но идентичен предыдущему. Если он уже установлен, менять его не нужно. ForgeGuard остаётся прежним.
++4. Папки данных НЕ удалять. housing.yml, shops.db, профессии, прогресс, баланс, ключ купюр и regions.yml не заменять справочными файлами.
++5. Запустить сервер обычным запуском. Не /reload, не PlugMan.
++6. Проверить /rpphousing status: ARM подключён, авто: true; привязка NPC должна остаться прежней.
++
++Если раньше распорядитель ещё не был настроен: создать отдельного NPC Citizens и выполнить /rpphousing bind <ID>. Подробная инструкция первого запуска — UPDATE_HOUSING_RU.md из предыдущего этапа, но её ручное добавление каждого объекта теперь необязательно.
++
++## Пример подготовки нового объекта без таблички
++
++Это пример новой аренды 200 Рун за 7 дней с максимумом предоплаты 28 дней. Цену и сроки подберите под сервер.
++
++После выделения объёма WorldEdit, в соответствующем мире:
++
++```text
++/rg define house_1
++/arm add house_1 RENT
++/arm setprice house_1 200 7d 28d
++```
++
++Теперь открыть распорядителя → «Частные дома». Дополнительная /rpphousing add не нужна. Для комнаты аналогично использовать ID room_1.
++
++Если регион уже зарегистрирован в ARM — /arm add повторять не нужно. Сначала проверьте его тип и условия. Прежний home типа SELL не конвертируется в RENT автоматически.
++
++## Проверка на сервере
++
++- Проверить свободные house_1 и room_1, цену и срок из ARM.
++- Проверить, что warehouse_1, не-RENT и занятый RENT не видны.
++- Создать новый house_2 в ARM при открытом меню: он должен появиться при следующем обновлении.
++- Снять объект другим игроком: он должен исчезнуть из свободных. После корректного освобождения ARM — вернуться.
++- Проверить ручное имя/категорию без дубля, исключение remove, повторный запуск сервера и восстановление записи.
++- Проверить отмену, двойное подтверждение и изменение цены перед оплатой, прежние профессии, NPC-магазины и скорборд.
++
++На реальном Paper-сервере с клиентом Minecraft эта сборка здесь не запускалась. Автономные проверки — TEST_AUTO_HOUSING_RU.md. Деньги/владение по-прежнему обрабатывает ARM; прежние ограничения ARM 3.5.5 по порядку списания/сохранения не исправлялись этим обновлением.
+--- a/build-support/assemble.py
++++ b/build-support/assemble.py
+@@ -28,7 +28,7 @@
+   print(name,(output/name).stat().st_size,'bytes')
+  save('RPProfessions-1.7.4-runes.jar',entries)
+  for plugin,package in [('ForgeGuard','forgeguard'),('NPCProfessions','npcprofessions')]:
+-  version='1.4.0-housing' if plugin=='NPCProfessions' else '1.2.1-fixed'
++  version='1.4.1-auto-housing' if plugin=='NPCProfessions' else '1.2.1-fixed'
+   items={p.relative_to(classes).as_posix():p.read_bytes() for p in (classes/f'com/drun/{package}').rglob('*.class')}
+   if plugin=='NPCProfessions':
+    with zipfile.ZipFile(ROOT/'.build/deps/sqlite-jdbc.jar') as sqlite:
+--- a/build-support/paper-sources.txt
++++ b/build-support/paper-sources.txt
+@@ -38,3 +38,4 @@
+ NPCProfessions/src/main/java/com/drun/npcprofessions/housing/RentalGateway.java
+ NPCProfessions/src/main/java/com/drun/npcprofessions/housing/RentalOffer.java
+ NPCProfessions/src/main/java/com/drun/npcprofessions/housing/RentalOnlyGuard.java
++NPCProfessions/src/main/java/com/drun/npcprofessions/housing/AutoCategories.java
+--- a/tests/ArmRentalGatewayTest.java
++++ b/tests/ArmRentalGatewayTest.java
+@@ -43,4 +43,33 @@
+         Player other=mock(Player.class);when(other.hasPermission("arm.member.buy")).thenReturn(true);
+         assertThrows(IllegalStateException.class,()->gateway.rent(other,second));verify(region,times(1)).buy(any());
+     }
++    private void discoveryData(Region root,String worldName,String id){
++        World world=mock(World.class);when(world.getName()).thenReturn(worldName);when(root.getRegionworld()).thenReturn(world);
++        WGRegion wg=mock(WGRegion.class);when(wg.getId()).thenReturn(id);when(root.getRegion()).thenReturn(wg);
++    }
++    @Test void discoversRentInEveryWorldWithoutTouchingArm() {
++        var second=mock(RentRegion.class);discoveryData(region,"world","house_1");discoveryData(second,"other","room_1");
++        when(regions.iterator()).thenAnswer(a->List.<Region>of(region,second).iterator());
++        var found=gateway.discover(AutoCategories.read(new org.bukkit.configuration.file.YamlConfiguration()));
++        assertEquals(2,found.size());assertEquals(Set.of("world/house_1","other/room_1"),found.stream().map(HousingEntry::key).collect(java.util.stream.Collectors.toSet()));
++        verify(regions,never()).add(any(Region.class));verify(regions,never()).remove(any(Region.class));
++    }
++    @Test void discoverySkipsSellContractAndUnknownPrefix(){
++        var sale=mock(SellRegion.class);var contract=mock(ContractRegion.class);discoveryData(region,"world","shop_1");
++        when(regions.iterator()).thenAnswer(a->List.<Region>of(sale,contract,region).iterator());assertTrue(gateway.discover(AutoCategories.read(new org.bukkit.configuration.file.YamlConfiguration())).isEmpty());
++    }
++    @Test void discoversRoomsNestedUnderParentWithoutDuplicatesOrCycles(){
++        var parent=mock(SellRegion.class);var child=mock(RentRegion.class);discoveryData(child,"world","room_1");
++        when(parent.getSubregions()).thenReturn(Set.of(child));when(child.getSubregions()).thenReturn(Set.of(parent));
++        when(regions.iterator()).thenAnswer(a->List.<Region>of(parent,child).iterator());
++        assertEquals(1,gateway.discover(AutoCategories.read(new org.bukkit.configuration.file.YamlConfiguration())).size());
++    }
++    @Test void discoveryIncludesOccupiedForAdministrationButQuoteHidesIt(){
++        discoveryData(region,"world","house_1");when(region.isSold()).thenReturn(true);when(regions.iterator()).thenAnswer(a->List.<Region>of(region).iterator());
++        assertEquals(1,gateway.discover(AutoCategories.read(new org.bukkit.configuration.file.YamlConfiguration())).size());assertNull(gateway.quote(entry));
++    }
++    @Test void newAndRemovedRentRegionsAreDiscoveredWithoutReload(){
++        discoveryData(region,"world","house_1");var current=new ArrayList<Region>();when(regions.iterator()).thenAnswer(a->List.copyOf(current).iterator());
++        var rules=AutoCategories.read(new org.bukkit.configuration.file.YamlConfiguration());assertTrue(gateway.discover(rules).isEmpty());current.add(region);assertEquals(1,gateway.discover(rules).size());current.clear();assertTrue(gateway.discover(rules).isEmpty());
++    }
+ }
+--- a/tests/AutoCategoriesTest.java
++++ b/tests/AutoCategoriesTest.java
+@@ -0,0 +1,28 @@
++import com.drun.npcprofessions.housing.*;
++import org.bukkit.configuration.file.YamlConfiguration;
++import org.junit.jupiter.api.*;
++import java.util.*;
++import static org.junit.jupiter.api.Assertions.*;
++public class AutoCategoriesTest {
++    AutoCategories defaults=AutoCategories.read(new YamlConfiguration());
++    @Test void defaultPrefixesWorkWithOldConfig(){assertTrue(defaults.enabled());assertEquals("houses",defaults.entry("world","house_1").category());assertEquals("rooms",defaults.entry("world","room_1").category());}
++    @Test void caseInsensitivePrefix(){assertEquals("houses",defaults.entry("world","HoUsE_2").category());assertEquals("rooms",defaults.entry("world","ROOM_2").category());}
++    @Test void notASubstringSearch(){for(String id:List.of("warehouse_1","big_house_1","mushroom_1","roommate_1","household_1"))assertNull(defaults.entry("world",id),id);}
++    @Test void unknownIdIsNotClassified(){assertNull(defaults.entry("world","shop_1"));}
++    @Test void originalIdAndWorldPreserved(){var entry=defaults.entry("WORLD","House_01");assertEquals("WORLD",entry.world());assertEquals("House_01",entry.name());assertEquals("world/house_01",entry.key());}
++    @Test void matchingNamesInDifferentWorldsStaySeparate(){var one=defaults.entry("world","house_1");var two=defaults.entry("town","house_1");assertEquals(2,defaults.merge(List.of(),List.of(one,two)).size());}
++    @Test void exclusionsAreWorldSpecificAndCaseInsensitive(){var policy=new AutoCategories(true,Map.of("houses",List.of("house_")),List.of("WORLD/HOUSE_1"));assertNull(policy.entry("world","house_1"));assertNotNull(policy.entry("town","house_1"));}
++    @Test void customAndMultiplePrefixes(){var policy=new AutoCategories(true,Map.of("houses",List.of("home_","cottage_"),"rooms",List.of("dorm_")),List.of());assertEquals("houses",policy.entry("w","home_1").category());assertEquals("houses",policy.entry("w","cottage_1").category());assertEquals("rooms",policy.entry("w","dorm_1").category());assertNull(policy.entry("w","house_1"));}
++    @Test void longestPrefixWins(){var policy=new AutoCategories(true,Map.of("houses",List.of("house_"),"rooms",List.of("house_room_")),List.of());assertEquals("rooms",policy.entry("w","house_room_1").category());assertEquals("houses",policy.entry("w","house_1").category());}
++    @Test void samePrefixInTwoCategoriesRejected(){assertThrows(IllegalArgumentException.class,()->new AutoCategories(true,Map.of("houses",List.of("home_"),"rooms",List.of("HOME_")),List.of()));}
++    @Test void duplicatePrefixWithinCategoryIsHarmless(){var policy=new AutoCategories(true,Map.of("houses",List.of("house_","HOUSE_")),List.of());assertEquals("houses",policy.entry("w","house_1").category());}
++    @Test void invalidPrefixRejected(){for(String prefix:List.of(""," ","house *","*house*"))assertThrows(IllegalArgumentException.class,()->new AutoCategories(true,Map.of("houses",List.of(prefix)),List.of()));}
++    @Test void invalidExclusionsRejected(){for(String key:List.of("house_1","/house_1","world/","world/bad id"))assertThrows(IllegalArgumentException.class,()->new AutoCategories(true,Map.of(),List.of(key)));}
++    @Test void manualNameDescriptionAndCategoryWinWithoutDuplicates(){var manual=new HousingEntry("world","house_1","rooms","Особая комната",List.of("Описание"));var auto=defaults.entry("world","house_1");assertEquals(List.of(manual),defaults.merge(List.of(manual),List.of(auto,auto)));}
++    @Test void disabledAutoKeepsManualEntries(){var policy=new AutoCategories(false,Map.of("houses",List.of("house_")),List.of());var entry=defaults.entry("world","house_1");assertNull(policy.entry("world","house_1"));assertEquals(List.of(entry),policy.merge(List.of(entry),List.of(entry)));assertTrue(policy.merge(List.of(),List.of(entry)).isEmpty());}
++    @Test void manualEntryCanOverrideAutoExclusion(){var policy=new AutoCategories(true,Map.of("houses",List.of("house_")),List.of("world/house_1"));var entry=defaults.entry("world","house_1");assertEquals(List.of(entry),policy.merge(List.of(entry),List.of(entry)));}
++    @Test void sortedDiscoveryDoesNotDependOnArmIterationOrder(){var first=defaults.entry("world","house_1");var second=defaults.entry("world","house_2");assertEquals(List.of(first,second),defaults.merge(List.of(),List.of(second,first)));}
++    @Test void configDefaultsAndExplicitDisable(){var config=new YamlConfiguration();config.set("auto-categories.enabled",false);assertFalse(AutoCategories.read(config).enabled());}
++    @Test void badYamlTypesRejected() throws Exception {for(String yaml:List.of("auto-categories: []","auto-categories: {enabled: perhaps}","auto-categories: {houses: house_}","auto-categories: {houses: {prefixes: house_}}","auto-categories: {houses: {prefixes: [1]}}","auto-categories: {excluded-regions: [false]}")){var config=new YamlConfiguration();config.loadFromString(yaml);assertThrows(IllegalArgumentException.class,()->AutoCategories.read(config),yaml);}}
++    @Test void emptyPrefixListDisablesOnlyThatCategory(){var config=new YamlConfiguration();config.set("auto-categories.houses.prefixes",List.of());var policy=AutoCategories.read(config);assertNull(policy.entry("world","house_1"));assertNotNull(policy.entry("world","room_1"));}
++}
+--- a/tests/HousingConfigTest.java
++++ b/tests/HousingConfigTest.java
+@@ -36,4 +36,41 @@
+             ((AutoCloseable)manager).close();
+         }
+     }
++    private RentalGateway injectGateway(HousingManager manager) throws Exception {
++        var gateway=mock(RentalGateway.class);when(gateway.ready()).thenReturn(true);
++        var field=HousingManager.class.getDeclaredField("gateway");field.setAccessible(true);field.set(manager,gateway);return gateway;
++    }
++    @SuppressWarnings("unchecked") private java.util.List<RentalOffer> available(HousingManager manager,String category) throws Exception {
++        var method=HousingManager.class.getDeclaredMethod("available",String.class);method.setAccessible(true);return (java.util.List<RentalOffer>)method.invoke(manager,category);
++    }
++    @Test void oldConfigAutomaticallyShowsFreeRentWithoutManualEntries() throws Exception {
++        var manager=new HousingManager(plugin);var gateway=injectGateway(manager);var rules=AutoCategories.read(new org.bukkit.configuration.file.YamlConfiguration());
++        var house=rules.entry("world","house_1");var room=rules.entry("world","room_1");
++        when(gateway.discover(any(AutoCategories.class))).thenReturn(java.util.List.of(house,room));
++        var offer=new RentalOffer(house,20,1000,2000,new Object());when(gateway.quote(house)).thenReturn(offer);
++        assertEquals(java.util.List.of(offer),available(manager,"houses"));assertTrue(available(manager,"rooms").isEmpty());
++        when(gateway.quote(house)).thenReturn(null);assertTrue(available(manager,"houses").isEmpty());
++        when(gateway.quote(house)).thenReturn(offer);assertEquals(java.util.List.of(offer),available(manager,"houses"));
++        assertTrue(org.bukkit.configuration.file.YamlConfiguration.loadConfiguration(file.toFile()).getMapList("regions").isEmpty());manager.close();
++    }
++    @Test void removingAutomaticEntryPersistsExclusionWithoutArmMutation() throws Exception {
++        var manager=new HousingManager(plugin);var gateway=injectGateway(manager);var entry=AutoCategories.read(new org.bukkit.configuration.file.YamlConfiguration()).entry("world","house_1");
++        when(gateway.discover(any(AutoCategories.class))).thenReturn(java.util.List.of(entry));
++        var sender=mock(CommandSender.class);when(sender.hasPermission("rpphousing.admin")).thenReturn(true);
++        manager.onCommand(sender,mock(Command.class),"rpphousing",new String[]{"remove","world","house_1"});
++        var loaded=org.bukkit.configuration.file.YamlConfiguration.loadConfiguration(file.toFile());assertEquals(java.util.List.of("world/house_1"),loaded.getStringList("auto-categories.excluded-regions"));assertTrue(loaded.getMapList("regions").isEmpty());
++        assertNull(AutoCategories.read(loaded).entry("world","house_1"));verify(gateway,never()).rent(any(),any());manager.close();
++    }
++    @Test void manualAddOverridesAutoNameAndClearsExclusion() throws Exception {
++        Files.writeString(file,Files.readString(file)+"auto-categories:\n  excluded-regions: [world/house_1]\n");
++        var manager=new HousingManager(plugin);var gateway=injectGateway(manager);
++        var entry=new HousingEntry("world","house_1","houses","Дом у кузницы",java.util.List.of());when(gateway.quote(entry)).thenReturn(new RentalOffer(entry,20,1000,2000,new Object()));
++        var sender=mock(CommandSender.class);when(sender.hasPermission("rpphousing.admin")).thenReturn(true);
++        manager.onCommand(sender,mock(Command.class),"rpphousing",new String[]{"add","houses","world","house_1","Дом","у","кузницы"});
++        var loaded=org.bukkit.configuration.file.YamlConfiguration.loadConfiguration(file.toFile());assertEquals(1,loaded.getMapList("regions").size());assertEquals("Дом у кузницы",loaded.getMapList("regions").getFirst().get("name"));assertTrue(loaded.getStringList("auto-categories.excluded-regions").isEmpty());manager.close();
++    }
++    @Test void manualModeDoesNotScanArm() throws Exception {
++        Files.writeString(file,Files.readString(file)+"auto-categories:\n  enabled: false\n");var manager=new HousingManager(plugin);var gateway=injectGateway(manager);
++        assertTrue(available(manager,"houses").isEmpty());verify(gateway,never()).discover(any());manager.close();
++    }
+ }
+--- a/tests/HousingGuiGuardTest.java
++++ b/tests/HousingGuiGuardTest.java
+@@ -39,4 +39,15 @@
+     @Test void revokedPermissionCancelsConfirm() throws Exception {manager.click(event);when(player.hasPermission("rpphousing.use")).thenReturn(false);tasks.getFirst().run();verify(gateway,never()).rent(any(),any());}
+     @Test void expiredQuoteCancelsConfirm() throws Exception {var f=HousingView.class.getDeclaredField("expires");f.setAccessible(true);f.setLong(view,0L);manager.click(event);tasks.getFirst().run();verify(gateway,never()).rent(any(),any());}
+     @Test void unusedSlotsDoNotConsumeView(){when(event.getRawSlot()).thenReturn(0);manager.click(event);assertFalse(view.consumed);assertTrue(tasks.isEmpty());}
++    private RentalOffer autoOffer() throws Exception {
++        var rules=AutoCategories.read(new org.bukkit.configuration.file.YamlConfiguration());
++        var automatic=new RentalOffer(rules.entry("world","room_1"),21,86400000,604800000,new Object());
++        field("autoCategories",rules);field("entries",List.of());
++        view=new HousingView(uuid,7,HousingView.Mode.CONFIRM,"rooms",0,automatic,"Аренда");when(inventory.getHolder()).thenReturn(view);
++        when(gateway.quote(automatic.entry())).thenReturn(automatic);when(gateway.rent(player,automatic)).thenReturn(true);
++        return automatic;
++    }
++    @Test void automaticallyDiscoveredOfferCanBeConfirmedWithoutManualEntry() throws Exception {var automatic=autoOffer();manager.click(event);tasks.getFirst().run();verify(gateway,times(1)).rent(player,automatic);}
++    @Test void manualOverrideInvalidatesOldAutoOffer() throws Exception {var automatic=autoOffer();field("entries",List.of(entry));manager.click(event);tasks.getFirst().run();verify(gateway,never()).rent(any(),any());}
++    @Test void changedPrefixPolicyInvalidatesAutoConfirmation() throws Exception {autoOffer();manager.click(event);field("autoCategories",new AutoCategories(true,Map.of("rooms",List.of("dorm_")),List.of()));tasks.getFirst().run();verify(gateway,never()).rent(any(),any());}
+ }
+--- a/tests/test_configs.py
++++ b/tests/test_configs.py
+@@ -57,4 +57,6 @@
+   cfg=yaml.safe_load((ROOT/'NPCProfessions/src/main/resources/housing.yml').read_text());self.assertIs(cfg['enabled'],True);self.assertIs(cfg['rental-only'],True);self.assertEqual(cfg['regions'],[]);self.assertEqual(cfg['npc-uuid'],'');self.assertEqual(set(cfg['categories']),{'houses','rooms'})
+  def test_housing_optional_arm_and_admin_command(self):
+   cfg=yaml.safe_load((ROOT/'NPCProfessions/src/main/resources/plugin.yml').read_text());self.assertIn('AdvancedRegionMarket',cfg['softdepend']);self.assertEqual(cfg['commands']['rpphousing']['permission'],'rpphousing.admin');self.assertEqual(cfg['permissions']['rpphousing.admin']['default'],'op');self.assertEqual(cfg['permissions']['rpphousing.use']['default'],True)
++ def test_auto_housing_default_prefixes(self):
++  cfg=yaml.safe_load((ROOT/'NPCProfessions/src/main/resources/housing.yml').read_text());auto=cfg['auto-categories'];self.assertIs(auto['enabled'],True);self.assertEqual(auto['houses']['prefixes'],['house_']);self.assertEqual(auto['rooms']['prefixes'],['room_']);self.assertEqual(auto['excluded-regions'],[])
+ if __name__=='__main__': unittest.main(verbosity=2)

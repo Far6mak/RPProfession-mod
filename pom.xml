@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+    Общий проект: собирает всё одной командой из этой папки:
+        mvn install -DskipTests
+    Порядок сборки Maven определяет сам: библиотеки -> RPProfessions -> аддоны.
+-->
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <groupId>com.drun</groupId>
+    <artifactId>rpp-workspace</artifactId>
+    <version>1.0.0</version>
+    <packaging>pom</packaging>
+    <name>RPP workspace</name>
+
+    <modules>
+        <module>libs/spigot-simple-libs</module>
+        <module>RPProfessions-1.7.0</module>
+        <module>ForgeGuard</module>
+        <module>NPCProfessions</module>
+    </modules>
+</project>

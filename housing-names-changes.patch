@@ -1,0 +1,384 @@
+--- a/NPCProfessions/pom.xml
++++ b/NPCProfessions/pom.xml
+@@ -6,7 +6,7 @@
+ 
+     <groupId>com.drun</groupId>
+     <artifactId>NPCProfessions</artifactId>
+-    <version>1.4.1-auto-housing</version>
++    <version>1.4.2-housing-names</version>
+     <packaging>jar</packaging>
+     <name>NPCProfessions</name>
+ 
+--- a/NPCProfessions/src/main/java/com/drun/npcprofessions/housing/ArmRentalGateway.java
++++ b/NPCProfessions/src/main/java/com/drun/npcprofessions/housing/ArmRentalGateway.java
+@@ -36,6 +36,23 @@
+         var children=region.getSubregions();
+         if(children!=null)for(Region child:children)collect(child,rules,result,seen);
+     }
++    /** Works after purchase too: sold RENTs still have an address. Does not load blocks/chunks. */
++    public RentalLocation location(HousingEntry entry){
++        AdvancedRegionMarket api=arm();if(api==null)return null;
++        Region region=api.getRegionManager().getRegionByNameAndWorld(entry.region(),entry.world());
++        if(!(region instanceof RentRegion)||region.getRegionworld()==null)return null;
++        var world=region.getRegionworld();
++        for(var point:new org.bukkit.Location[]{region.getPlayerTeleportLocation(),region.getTeleportLocation()}){
++            if(point!=null&&world.equals(point.getWorld())&&valid(point.getX())&&valid(point.getY())&&valid(point.getZ()))
++                return new RentalLocation(world.getName(),point.getBlockX(),point.getBlockY(),point.getBlockZ(),false);
++        }
++        var wg=region.getRegion();if(wg==null)return null;
++        var min=wg.getMinPoint();var max=wg.getMaxPoint();if(min==null||max==null)return null;
++        double x=min.getX()/2+max.getX()/2,y=min.getY()/2+max.getY()/2,z=min.getZ()/2+max.getZ()/2;
++        if(!valid(x)||!valid(y)||!valid(z))return null;
++        return new RentalLocation(world.getName(),(int)Math.floor(x),(int)Math.floor(y),(int)Math.floor(z),true);
++    }
++    private static boolean valid(double n){return Double.isFinite(n)&&n>=Integer.MIN_VALUE&&n<=Integer.MAX_VALUE;}
+     public boolean rent(Player player,RentalOffer offer) throws Exception {
+         if(!player.hasPermission("arm.member.buy"))throw new IllegalStateException("Нет разрешения arm.member.buy на оформление аренды.");
+         RentalOffer current=quote(offer.entry());
+--- a/NPCProfessions/src/main/java/com/drun/npcprofessions/housing/AutoCategories.java
++++ b/NPCProfessions/src/main/java/com/drun/npcprofessions/housing/AutoCategories.java
+@@ -56,7 +56,7 @@
+         if(excluded.contains(world.toLowerCase(Locale.ROOT)+"/"+id))return null;
+         String matched=null;int length=-1;
+         for(var rule:prefixes.entrySet())for(String prefix:rule.getValue())if(id.startsWith(prefix)&&prefix.length()>length){matched=rule.getKey();length=prefix.length();}
+-        return matched==null?null:new HousingEntry(world,region,matched,region,List.of());
++        return matched==null?null:new HousingEntry(world,region,matched,HousingEntry.automaticName(matched,region.substring(length)),List.of());
+     }
+     /** Manual entries win by world/ID, including category, name and description. */
+     public List<HousingEntry> merge(List<HousingEntry> manual,List<HousingEntry> discovered){
+--- a/NPCProfessions/src/main/java/com/drun/npcprofessions/housing/HousingEntry.java
++++ b/NPCProfessions/src/main/java/com/drun/npcprofessions/housing/HousingEntry.java
+@@ -7,5 +7,16 @@
+         if(name==null||name.isBlank())name=region;
+         description=List.copyOf(description);
+     }
++    public static String automaticName(String category,String suffix){
++        String label=category.equals("houses")?"Дом":"Комната";
++        String clean=suffix.replace('_',' ').replace('-',' ').trim();
++        return clean.isEmpty()?label:label+(clean.matches("[0-9]+")?" №":" — ")+clean;
++    }
++    public String displayName(){
++        if(!name.equalsIgnoreCase(region))return name;
++        String prefix=category.equals("houses")?"house_":"room_";
++        String suffix=region.toLowerCase(Locale.ROOT).startsWith(prefix)?region.substring(prefix.length()):region;
++        return automaticName(category,suffix);
++    }
+     public String key(){return world.toLowerCase(Locale.ROOT)+"/"+region.toLowerCase(Locale.ROOT);}
+ }
+--- a/NPCProfessions/src/main/java/com/drun/npcprofessions/housing/HousingManager.java
++++ b/NPCProfessions/src/main/java/com/drun/npcprofessions/housing/HousingManager.java
+@@ -133,8 +133,8 @@
+         lines.add("&7Цена за период: &e"+RuneCurrency.format(offer.price()));
+         lines.add("&7Срок: &f"+RentalOffer.duration(offer.period()));
+         lines.add("&7Макс. предоплата: &f"+RentalOffer.duration(offer.maxPrepay()));
+-        lines.add("&8"+offer.entry().world()+" / "+offer.entry().region());lines.add(action);
+-        item(v,slot,offer.entry().category().equals("houses")?Material.OAK_DOOR:Material.WHITE_BED,"&f"+offer.entry().name(),lines);
++        if(config!=null&&config.getBoolean("show-region-id",false))lines.add("&8"+offer.entry().world()+" / "+offer.entry().region());lines.add(action);
++        item(v,slot,offer.entry().category().equals("houses")?Material.OAK_DOOR:Material.WHITE_BED,"&f"+offer.entry().displayName(),lines);
+     }
+     private static void item(HousingView v,int slot,Material material,String name,List<String> lore){
+         ItemStack stack=new ItemStack(material);var meta=stack.getItemMeta();meta.setDisplayName(color(name));meta.setLore(lore.stream().map(HousingManager::color).toList());stack.setItemMeta(meta);v.getInventory().setItem(slot,stack);
+@@ -167,10 +167,24 @@
+         if(!isCatalogEntry(v.offer.entry())||!v.offer.sameTerms(quote(v.offer.entry())))throw new IllegalStateException("Объект занят или условия изменились. Деньги не списаны этим меню.");
+         p.closeInventory();expected.put(p.getUniqueId(),v.offer);
+         try{
+-            if(gateway.rent(p,v.offer))p.sendMessage("§aАренда оформлена: "+v.offer.entry().name()+" §7на "+RentalOffer.duration(v.offer.period()));
++            if(gateway.rent(p,v.offer)){
++                p.sendMessage("§aАренда оформлена: "+color(v.offer.entry().displayName())+" §7на "+RentalOffer.duration(v.offer.period()));
++                sendAddress(p,v.offer.entry());
++            }
+             else p.sendMessage("§eARM не подтвердил оформление аренды. Проверьте сообщение ARM.");
+         }catch(Exception|LinkageError e){error(p,e);}
+         finally{expected.remove(p.getUniqueId());}
++    }
++    private void sendAddress(Player player,HousingEntry entry){
++        if(config!=null&&!config.getBoolean("show-coordinates-on-rent",true))return;
++        // A lookup failure must not turn a completed rental into an apparent transaction failure.
++        try{
++            var address=gateway.location(entry);
++            player.sendMessage(address==null?"§eКоординаты жилья не заданы. Уточните адрес у администратора.":address.message());
++        }catch(RuntimeException|LinkageError failure){
++            player.sendMessage("§eАренда сохранена, но адрес сейчас недоступен. Уточните его у администратора.");
++            plugin.getLogger().warning("Housing address lookup: "+failure);
++        }
+     }
+     @EventHandler(priority=EventPriority.HIGHEST) public void drag(InventoryDragEvent e){if(e.getView().getTopInventory().getHolder() instanceof HousingView)e.setCancelled(true);}
+     @EventHandler public void inventoryClose(InventoryCloseEvent e){if(e.getInventory().getHolder() instanceof HousingView v)views.remove(e.getPlayer().getUniqueId(),v);}
+@@ -221,6 +235,17 @@
+                 edit(c->{var list=new ArrayList<>(c.getMapList("regions"));Map<String,Object> row=new LinkedHashMap<>();row.put("world",entry.world());row.put("region",entry.region());row.put("category",entry.category());row.put("name",entry.name());row.put("description",entry.description());list.add(row);c.set("regions",list);
+                     var excluded=new ArrayList<>(c.getStringList("auto-categories.excluded-regions"));excluded.removeIf(key->key.equalsIgnoreCase(entry.key()));c.set("auto-categories.excluded-regions",excluded);});sender.sendMessage("§aВ каталог добавлено: "+entry.name());return true;
+             }
++            if(args.length>=4&&args[0].equalsIgnoreCase("name")){
++                var probe=new HousingEntry(args[1],args[2],"houses",args[2],List.of());
++                var original=catalogue().stream().filter(e->e.key().equals(probe.key())).findFirst().orElseThrow(()->new IllegalArgumentException("Регион отсутствует в каталоге."));
++                String name=String.join(" ",Arrays.copyOfRange(args,3,args.length)).trim();
++                if(name.isBlank()||name.length()>128||name.chars().anyMatch(Character::isISOControl))throw new IllegalArgumentException("Название: от 1 до 128 символов, без управляющих знаков.");
++                edit(c->{var list=new ArrayList<>(c.getMapList("regions"));boolean found=false;
++                    for(int i=0;i<list.size();i++){var row=list.get(i);if(String.valueOf(row.get("world")).equalsIgnoreCase(original.world())&&String.valueOf(row.get("region")).equalsIgnoreCase(original.region())){Map<Object,Object> updated=new LinkedHashMap<>(row);updated.put("name",name);list.set(i,updated);found=true;break;}}
++                    if(!found){Map<String,Object> row=new LinkedHashMap<>();row.put("world",original.world());row.put("region",original.region());row.put("category",original.category());row.put("name",name);row.put("description",original.description());list.add(row);}
++                    c.set("regions",list);
++                });sender.sendMessage("§aНазвание жилья: "+color(name)+"§a. ID региона не изменён.");return true;
++            }
+             if(args.length==3&&args[0].equalsIgnoreCase("remove")){
+                 var probe=new HousingEntry(args[1],args[2],"houses",args[2],List.of());
+                 if(catalogue().stream().noneMatch(e->e.key().equals(probe.key())))throw new IllegalArgumentException("Регион отсутствует в каталоге.");
+@@ -228,7 +253,7 @@
+                     var excluded=new ArrayList<>(c.getStringList("auto-categories.excluded-regions"));if(excluded.stream().noneMatch(key->key.equalsIgnoreCase(probe.key())))excluded.add(probe.key());c.set("auto-categories.excluded-regions",excluded);
+                 });sender.sendMessage("§aРегион убран только из каталога NPC; данные ARM сохранены.");return true;
+             }
+-            sender.sendMessage("§e/rpphousing bind <NPC_ID> | add <houses|rooms> <world> <region> [название] | remove <world> <region> | preview | status | reload");
++            sender.sendMessage("§e/rpphousing bind <NPC_ID> | add <houses|rooms> <world> <region> [название] | name <world> <region> <название> | remove <world> <region> | preview | status | reload");
+         }catch(Exception|LinkageError e){error(sender,e);}
+         return true;
+     }
+--- a/NPCProfessions/src/main/java/com/drun/npcprofessions/housing/RentalGateway.java
++++ b/NPCProfessions/src/main/java/com/drun/npcprofessions/housing/RentalGateway.java
+@@ -4,5 +4,6 @@
+     boolean ready();
+     RentalOffer quote(HousingEntry entry);
+     default java.util.List<HousingEntry> discover(AutoCategories rules){return java.util.List.of();}
++    default RentalLocation location(HousingEntry entry){return null;}
+     boolean rent(Player player,RentalOffer offer) throws Exception;
+ }
+--- a/NPCProfessions/src/main/java/com/drun/npcprofessions/housing/RentalLocation.java
++++ b/NPCProfessions/src/main/java/com/drun/npcprofessions/housing/RentalLocation.java
+@@ -0,0 +1,6 @@
++package com.drun.npcprofessions.housing;
++/** An address only; never implies that teleporting here is safe. */
++public record RentalLocation(String world,int x,int y,int z,boolean approximate) {
++    public RentalLocation { if(world==null||world.isBlank())throw new IllegalArgumentException("Не задан мир адреса"); }
++    public String message(){return "§7"+(approximate?"Ориентир (центр региона)":"Адрес")+": §f"+world+" §7— §fX: "+x+", Y: "+y+", Z: "+z;}
++}
+--- a/NPCProfessions/src/main/resources/housing.yml
++++ b/NPCProfessions/src/main/resources/housing.yml
+@@ -8,6 +8,10 @@
+ npc-uuid: ""
+ title: "&6Городское жильё"
+ refresh-ticks: 20
++# Технический ID нужен администраторам, но обычно не нужен в меню игроков.
++show-region-id: false
++# Адрес после успешной аренды; без точки ARM выводится центр региона как ориентир.
++show-coordinates-on-rent: true
+ # В старом конфиге без этого раздела действуют те же настройки по умолчанию.
+ # Только начало ID, без учёта регистра; при пересечении выигрывает самый длинный префикс.
+ auto-categories:
+--- a/README.md
++++ b/README.md
+@@ -1,3 +1,7 @@
++# Последнее обновление: названия и адреса жилья
++
++См. UPDATE_HOUSING_NAMES_RU.md и TEST_HOUSING_NAMES_RU.md.
++
+ # Последнее обновление: автоматические категории жилья
+ 
+ Актуальная инструкция: UPDATE_AUTO_HOUSING_RU.md. Проверки: TEST_AUTO_HOUSING_RU.md. Остальные инструкции ниже сохранены как история предыдущих этапов.
+--- a/TEST_HOUSING_NAMES_RU.md
++++ b/TEST_HOUSING_NAMES_RU.md
+@@ -0,0 +1,30 @@
++# Проверки NPCProfessions 1.4.2-housing-names
++
++Сборка JDK 21 против Paper API 1.21.4 и предоставленного ARM 3.5.5.
++
++Пройдено 236 Java-тестов и 24 Python-теста конфигураций. Подробности: reports/housing-names-build.log. Проверяется именно собранный JAR, не только отдельные классы.
++
++Новые сценарии:
++- читаемые автоматические названия, сохранение технического ID и мира, пользовательских имён и приоритета длинного префикса;
++- переименование занятого автоматического объекта без quote/buy, повторное переименование ручной записи без дублей с сохранением описания, категории и дополнительных полей;
++- отказ переименования без прав или для неизвестного объекта без изменения файла;
++- приоритет точки входа ARM, резервная точка, геометрический центр, отрицательные координаты, некорректные точки и отсутствие данных;
++- получение адреса после аренды занятого объекта; отсутствие загрузки чанков;
++- адрес и имя в сообщении успешной аренды, отсутствие адреса при отказе, отключение координат настройкой;
++- ошибка получения адреса после успешной аренды не приводит к повторной попытке оплаты или ложному сообщению об ошибке аренды.
++
++Сохранены прежние тесты меню, устаревших подтверждений, повторных кликов, авто-каталога, отсутствующего ARM, только RENT, магазинов, журнала операций, валюты, прогресса, рецептов, скорборда и ForgeGuard.
++
++RPProfessions и ForgeGuard проверены на побайтную идентичность предыдущей сборке. ARM/Vault/Citizens/WorldEdit не встраиваются в NPCProfessions; SQLite поставляется как прежде.
++
++## Проверить на живом сервере
++
++1. На старом housing.yml проверить Дом №1 / Комната №1 и отсутствие строки с техническим ID.
++2. Задать /rpphousing name world house_1 Дом у кузницы, повторно открыть NPC. Название должно быть в списке, подтверждении и итоговом сообщении.
++3. Установить /arm settplocation house_1 в безопасном месте внутри региона. После аренды тестовым игроком сверить мир и координаты с этой точкой.
++4. Без точки проверить явно помеченный ориентир; не использовать его как безопасную телепортацию.
++5. Проверить отмену, недостаток денег, занятость и смену цены перед подтверждением: меню не должно сообщать об успешной аренде или отправлять адрес при отказе.
++6. Перезапустить сервер: название, UUID NPC, баланс, аренда и магазины должны сохраниться.
++7. Проверить другие NPC профессий, склад магазина и прежний скорборд.
++
++Живой Paper-сервер и клиент Minecraft в этой среде не запускались. Тесты с моками ARM не доказывают транзакционную атомарность реального ARM/Vault или отсутствие конфликтов со сторонними плагинами.
+--- a/UPDATE_AUTO_HOUSING_RU.md
++++ b/UPDATE_AUTO_HOUSING_RU.md
+@@ -1,3 +1,5 @@
++> Историческая инструкция версии 1.4.1. В версии 1.4.2 названия и установка изменены: см. UPDATE_HOUSING_NAMES_RU.md.
++
+ # Автоматический каталог аренды — NPCProfessions 1.4.1-auto-housing
+ 
+ Paper 1.21.4 / Java 21 / AdvancedRegionMarket 3.5.5. Это обновление предыдущей сборки с NPC-распорядителем.
+--- a/UPDATE_HOUSING_NAMES_RU.md
++++ b/UPDATE_HOUSING_NAMES_RU.md
+@@ -0,0 +1,74 @@
++# Названия и адреса жилья — NPCProfessions 1.4.2-housing-names
++
++Для Paper 1.21.4, Java 21, AdvancedRegionMarket 3.5.5. Обновление рабочего автоматического каталога NPC.
++
++## Изменения
++
++- По умолчанию house_1 отображается как «Дом №1», room_1 — как «Комната №1». Технические ID и автоматическая классификация не меняются.
++- Собственное название используется в списке жилья, подтверждении и сообщении об успешной аренде. Уже заданные названия сохраняются.
++- Техническая строка «world / house_1» в меню игроков скрыта по умолчанию.
++- После успешной аренды приходит отдельное сообщение с миром и X/Y/Z. При отмене или отказе ARM адрес не отправляется.
++- Аренда, цена, срок, ограничения, владелец и оплата по-прежнему обрабатываются ARM. Отдельного повторного списания в Vault нет.
++
++## Назначить название
++
++Администратор в игре или консоли:
++
++```text
++/rpphousing name world house_1 Дом у кузницы
++/rpphousing name world room_1 Комната над таверной
++```
++
++Замените world на фактическое имя мира. Кавычки вокруг названия не нужны. Право: rpphousing.admin. Поддерживаются названия с пробелами и цветами &6 и т. п. Длина — до 128 символов.
++
++Работает и для свободного, и для уже занятого объекта в каталоге. Для автоматического объекта сохраняется ручная запись в housing.yml; повторная команда обновляет её без дублей. Категория, описание и дополнительные поля существующей записи сохраняются. Привязка NPC и данные ARM не изменяются. Открытые меню/подтверждения закрываются при обновлении настроек — их надо открыть заново.
++
++Регион должен уже находиться в каталоге NPC. При выключенной автоклассификации сначала нужна ручная запись. Исключённые через remove регионы команда name не возвращает.
++
++Важно: это отображаемое название нашего меню, а не переименование региона WorldGuard/ARM. В административных сообщениях самого ARM («Price modified for house_1» и т. п.) и его командах остаётся технический ID. Эти сообщения не перехватываются.
++
++## Точный адрес у входа
++
++Администратору нужно встать в безопасном месте у входа, **внутри границ нужного региона и в его мире**, затем выполнить:
++
++```text
++/arm settplocation house_1
++```
++
++ARM проверяет возможность установки точки; для администратора требуется arm.admin.settplocation (либо соответствующие разрешения ARM). Убедитесь, что команда завершилась успешно. Она задаёт точку телепортации самого ARM; новое меню использует её как адрес, но само игрока не телепортирует.
++
++Порядок выбора координат:
++1. Пользовательская точка ARM getPlayerTeleportLocation(), устанавливаемая settplocation.
++2. Если её нет — другая настроенная точка ARM getTeleportLocation().
++3. Если точек нет — геометрический центр границ WorldGuard. В чате он явно помечен как «Ориентир (центр региона)»: это **не гарантированно безопасное место**, Y может быть внутри блока или между этажами. Лучше установить точку у входа.
++
++Неверный мир и некорректные числовые координаты точки не используются. Координаты округляются вниз до блока, в том числе отрицательные. Чанки не загружаются, блоки не изменяются. Если адрес получить не удалось, игрок видит уведомление; уже оформленная аренда не отменяется и оплата не повторяется.
++
++Пример чата:
++
++```text
++Аренда оформлена: Дом у кузницы на 7 д.
++Адрес: world — X: 339, Y: 64, Z: 293
++```
++
++## Необязательные настройки
++
++Эти значения действуют и для прежнего housing.yml, даже если ключей в нём ещё нет. Файл автоматически не заменяется:
++
++```yaml
++show-region-id: false
++show-coordinates-on-rent: true
++```
++
++Для показа технической строки в меню включите show-region-id. После ручной правки — /rpphousing reload.
++
++## Установка обновления
++
++1. Полностью остановить сервер и сделать резервную копию папки NPCProfessions и данных ARM/Vault.
++2. Удалить старый JAR NPCProfessions, установить **NPCProfessions-1.4.2-housing-names.jar**. Одновременно должен оставаться только один JAR NPCProfessions.
++3. RPProfessions-1.7.4-runes.jar включён в архив для полноты и побайтно совпадает с предыдущей сборкой; если уже установлен, заменять не нужно. ForgeGuard не менялся.
++4. Не удалять папки данных и не заменять существующий housing.yml справочным файлом. Не трогать shops.db, регионы, балансы, прогресс, ключ купюр и привязки NPC.
++5. Запустить сервер обычным способом, без /reload и PlugMan. Проверить /rpphousing status.
++6. Задать название и точку у входа, открыть NPC и проверить аренду тестовым игроком без OP.
++
++На реальном Paper-сервере с клиентом Minecraft эта сборка здесь не запускалась. Автоматические проверки описаны в TEST_HOUSING_NAMES_RU.md. Прежние ограничения ARM 3.5.5 по обработке EconomyResponse и порядку изменения владельца/списания денег не исправлялись этим обновлением.
+--- a/build-support/assemble.py
++++ b/build-support/assemble.py
+@@ -28,7 +28,7 @@
+   print(name,(output/name).stat().st_size,'bytes')
+  save('RPProfessions-1.7.4-runes.jar',entries)
+  for plugin,package in [('ForgeGuard','forgeguard'),('NPCProfessions','npcprofessions')]:
+-  version='1.4.1-auto-housing' if plugin=='NPCProfessions' else '1.2.1-fixed'
++  version='1.4.2-housing-names' if plugin=='NPCProfessions' else '1.2.1-fixed'
+   items={p.relative_to(classes).as_posix():p.read_bytes() for p in (classes/f'com/drun/{package}').rglob('*.class')}
+   if plugin=='NPCProfessions':
+    with zipfile.ZipFile(ROOT/'.build/deps/sqlite-jdbc.jar') as sqlite:
+--- a/build-support/paper-sources.txt
++++ b/build-support/paper-sources.txt
+@@ -39,3 +39,4 @@
+ NPCProfessions/src/main/java/com/drun/npcprofessions/housing/RentalOffer.java
+ NPCProfessions/src/main/java/com/drun/npcprofessions/housing/RentalOnlyGuard.java
+ NPCProfessions/src/main/java/com/drun/npcprofessions/housing/AutoCategories.java
++NPCProfessions/src/main/java/com/drun/npcprofessions/housing/RentalLocation.java
+--- a/tests/ArmRentalGatewayTest.java
++++ b/tests/ArmRentalGatewayTest.java
+@@ -72,4 +72,13 @@
+         discoveryData(region,"world","house_1");var current=new ArrayList<Region>();when(regions.iterator()).thenAnswer(a->List.copyOf(current).iterator());
+         var rules=AutoCategories.read(new org.bukkit.configuration.file.YamlConfiguration());assertTrue(gateway.discover(rules).isEmpty());current.add(region);assertEquals(1,gateway.discover(rules).size());current.clear();assertTrue(gateway.discover(rules).isEmpty());
+     }
++
++    private World addressWorld(){var w=mock(World.class);when(w.getName()).thenReturn("world");when(region.getRegionworld()).thenReturn(w);return w;}
++    @Test void addressPrefersPlayerEntranceEvenAfterRent(){var w=addressWorld();when(region.isSold()).thenReturn(true);when(region.getPlayerTeleportLocation()).thenReturn(new Location(w,-1.2,65.8,34.7));when(region.getTeleportLocation()).thenReturn(new Location(w,9,9,9));assertEquals(new RentalLocation("world",-2,65,34,false),gateway.location(entry));verify(w,never()).getChunkAt(anyInt(),anyInt());}
++    @Test void addressUsesAdminPresetWhenPlayerPointMissing(){var w=addressWorld();when(region.getTeleportLocation()).thenReturn(new Location(w,10,64,20));assertEquals(new RentalLocation("world",10,64,20,false),gateway.location(entry));}
++    @Test void addressFallsBackToCenterNotSafeTeleport(){addressWorld();when(wg.getMinPoint()).thenReturn(new org.bukkit.util.Vector(-5,60,10));when(wg.getMaxPoint()).thenReturn(new org.bukkit.util.Vector(2,70,20));assertEquals(new RentalLocation("world",-2,65,15,true),gateway.location(entry));}
++    @Test void addressRejectsWrongWorldOrInvalidPoint(){var w=addressWorld();when(region.getPlayerTeleportLocation()).thenReturn(new Location(mock(World.class),1,2,3));when(region.getTeleportLocation()).thenReturn(new Location(w,Double.NaN,2,3));assertNull(gateway.location(entry));}
++    @Test void addressMissingDataReturnsNull(){assertNull(gateway.location(entry));addressWorld();assertNull(gateway.location(entry));}
++    @Test void addressDoesNotAcceptPermanentSale(){when(regions.getRegionByNameAndWorld("house_1","world")).thenReturn(mock(SellRegion.class));assertNull(gateway.location(entry));}
++
+ }
+--- a/tests/AutoCategoriesTest.java
++++ b/tests/AutoCategoriesTest.java
+@@ -9,7 +9,7 @@
+     @Test void caseInsensitivePrefix(){assertEquals("houses",defaults.entry("world","HoUsE_2").category());assertEquals("rooms",defaults.entry("world","ROOM_2").category());}
+     @Test void notASubstringSearch(){for(String id:List.of("warehouse_1","big_house_1","mushroom_1","roommate_1","household_1"))assertNull(defaults.entry("world",id),id);}
+     @Test void unknownIdIsNotClassified(){assertNull(defaults.entry("world","shop_1"));}
+-    @Test void originalIdAndWorldPreserved(){var entry=defaults.entry("WORLD","House_01");assertEquals("WORLD",entry.world());assertEquals("House_01",entry.name());assertEquals("world/house_01",entry.key());}
++    @Test void originalIdAndWorldPreserved(){var entry=defaults.entry("WORLD","House_01");assertEquals("WORLD",entry.world());assertEquals("House_01",entry.region());assertEquals("Дом №01",entry.name());assertEquals("world/house_01",entry.key());}
+     @Test void matchingNamesInDifferentWorldsStaySeparate(){var one=defaults.entry("world","house_1");var two=defaults.entry("town","house_1");assertEquals(2,defaults.merge(List.of(),List.of(one,two)).size());}
+     @Test void exclusionsAreWorldSpecificAndCaseInsensitive(){var policy=new AutoCategories(true,Map.of("houses",List.of("house_")),List.of("WORLD/HOUSE_1"));assertNull(policy.entry("world","house_1"));assertNotNull(policy.entry("town","house_1"));}
+     @Test void customAndMultiplePrefixes(){var policy=new AutoCategories(true,Map.of("houses",List.of("home_","cottage_"),"rooms",List.of("dorm_")),List.of());assertEquals("houses",policy.entry("w","home_1").category());assertEquals("houses",policy.entry("w","cottage_1").category());assertEquals("rooms",policy.entry("w","dorm_1").category());assertNull(policy.entry("w","house_1"));}
+@@ -25,4 +25,10 @@
+     @Test void configDefaultsAndExplicitDisable(){var config=new YamlConfiguration();config.set("auto-categories.enabled",false);assertFalse(AutoCategories.read(config).enabled());}
+     @Test void badYamlTypesRejected() throws Exception {for(String yaml:List.of("auto-categories: []","auto-categories: {enabled: perhaps}","auto-categories: {houses: house_}","auto-categories: {houses: {prefixes: house_}}","auto-categories: {houses: {prefixes: [1]}}","auto-categories: {excluded-regions: [false]}")){var config=new YamlConfiguration();config.loadFromString(yaml);assertThrows(IllegalArgumentException.class,()->AutoCategories.read(config),yaml);}}
+     @Test void emptyPrefixListDisablesOnlyThatCategory(){var config=new YamlConfiguration();config.set("auto-categories.houses.prefixes",List.of());var policy=AutoCategories.read(config);assertNull(policy.entry("world","house_1"));assertNotNull(policy.entry("world","room_1"));}
++
++    @Test void friendlyAutoNames(){assertEquals("Дом №1",defaults.entry("world","house_1").displayName());assertEquals("Комната №5",defaults.entry("world","room_5").displayName());}
++    @Test void legacyManualRawNameIsFriendly(){assertEquals("Дом №21",new HousingEntry("world","house_21","houses","house_21",List.of()).displayName());}
++    @Test void explicitNameIsPreserved(){assertEquals("Дом у кузницы",new HousingEntry("world","house_1","houses","Дом у кузницы",List.of()).displayName());}
++    @Test void customLongestPrefixIsStrippedFromName(){var policy=new AutoCategories(true,Map.of("houses",List.of("home_"),"rooms",List.of("home_room_")),List.of());assertEquals("Комната №3",policy.entry("w","home_room_3").displayName());}
++
+ }
+--- a/tests/HousingConfigTest.java
++++ b/tests/HousingConfigTest.java
+@@ -73,4 +73,20 @@
+         Files.writeString(file,Files.readString(file)+"auto-categories:\n  enabled: false\n");var manager=new HousingManager(plugin);var gateway=injectGateway(manager);
+         assertTrue(available(manager,"houses").isEmpty());verify(gateway,never()).discover(any());manager.close();
+     }
++
++    @Test void renameAutoEntryAlsoWorksForOccupiedHousing() throws Exception {
++        var manager=new HousingManager(plugin);var gateway=injectGateway(manager);var entry=AutoCategories.read(new org.bukkit.configuration.file.YamlConfiguration()).entry("world","house_1");when(gateway.discover(any())).thenReturn(java.util.List.of(entry));
++        var sender=mock(CommandSender.class);when(sender.hasPermission("rpphousing.admin")).thenReturn(true);
++        manager.onCommand(sender,mock(Command.class),"rpphousing",new String[]{"name","WORLD","HOUSE_1","Дом","у","кузницы"});
++        var loaded=org.bukkit.configuration.file.YamlConfiguration.loadConfiguration(file.toFile());var rows=loaded.getMapList("regions");assertEquals(1,rows.size());assertEquals("Дом у кузницы",rows.getFirst().get("name"));assertEquals("houses",rows.getFirst().get("category"));assertEquals("house_1",rows.getFirst().get("region"));verify(gateway,never()).quote(any());verify(gateway,never()).rent(any(),any());manager.close();
++    }
++    @Test void renameManualPreservesFieldsAndDoesNotDuplicate() throws Exception {
++        Files.writeString(file,"enabled: true\ncustom-setting: keep\nregions:\n- {world: world, region: room_1, category: rooms, name: Old, description: [Street], extra: keep}\n");
++        var manager=new HousingManager(plugin);var sender=mock(CommandSender.class);when(sender.hasPermission("rpphousing.admin")).thenReturn(true);
++        for(String name:java.util.List.of("Первая","Вторая"))manager.onCommand(sender,mock(Command.class),"rpphousing",new String[]{"name","world","room_1",name});
++        var loaded=org.bukkit.configuration.file.YamlConfiguration.loadConfiguration(file.toFile());var rows=loaded.getMapList("regions");assertEquals(1,rows.size());var row=rows.getFirst();assertEquals("Вторая",row.get("name"));assertEquals("rooms",row.get("category"));assertEquals(java.util.List.of("Street"),row.get("description"));assertEquals("keep",row.get("extra"));assertEquals("keep",loaded.getString("custom-setting"));manager.close();
++    }
++    @Test void renameWithoutPermissionDoesNotWrite() throws Exception {var manager=new HousingManager(plugin);var original=Files.readString(file);manager.onCommand(mock(CommandSender.class),mock(Command.class),"rpphousing",new String[]{"name","world","house_1","Новое"});assertEquals(original,Files.readString(file));manager.close();}
++    @Test void renameUnknownDoesNotWrite() throws Exception {var manager=new HousingManager(plugin);var sender=mock(CommandSender.class);when(sender.hasPermission("rpphousing.admin")).thenReturn(true);var original=Files.readString(file);manager.onCommand(sender,mock(Command.class),"rpphousing",new String[]{"name","world","house_1","Новое"});assertEquals(original,Files.readString(file));manager.close();}
++
+ }
+--- a/tests/HousingGuiGuardTest.java
++++ b/tests/HousingGuiGuardTest.java
+@@ -50,4 +50,10 @@
+     @Test void automaticallyDiscoveredOfferCanBeConfirmedWithoutManualEntry() throws Exception {var automatic=autoOffer();manager.click(event);tasks.getFirst().run();verify(gateway,times(1)).rent(player,automatic);}
+     @Test void manualOverrideInvalidatesOldAutoOffer() throws Exception {var automatic=autoOffer();field("entries",List.of(entry));manager.click(event);tasks.getFirst().run();verify(gateway,never()).rent(any(),any());}
+     @Test void changedPrefixPolicyInvalidatesAutoConfirmation() throws Exception {autoOffer();manager.click(event);field("autoCategories",new AutoCategories(true,Map.of("rooms",List.of("dorm_")),List.of()));tasks.getFirst().run();verify(gateway,never()).rent(any(),any());}
++
++    @Test void successfulRentSendsAddressAndName() throws Exception {when(gateway.location(entry)).thenReturn(new RentalLocation("world",10,64,-2,false));manager.click(event);tasks.getFirst().run();verify(player).sendMessage("§aАренда оформлена: Комната §7на 1 д.");verify(player).sendMessage("§7Адрес: §fworld §7— §fX: 10, Y: 64, Z: -2");verify(gateway,times(1)).rent(player,offer);}
++    @Test void rejectedRentDoesNotLookupAddress() throws Exception {when(gateway.rent(player,offer)).thenReturn(false);manager.click(event);tasks.getFirst().run();verify(gateway,never()).location(any());}
++    @Test void addressFailureDoesNotRetryOrReportFailedRent() throws Exception {when(plugin.getLogger()).thenReturn(java.util.logging.Logger.getAnonymousLogger());when(gateway.location(entry)).thenThrow(new IllegalStateException("address error"));manager.click(event);tasks.getFirst().run();verify(gateway,times(1)).rent(player,offer);verify(player).sendMessage("§aАренда оформлена: Комната §7на 1 д.");verify(player).sendMessage("§eАренда сохранена, но адрес сейчас недоступен. Уточните его у администратора.");verify(player,never()).sendMessage(startsWith("§cАренда:"));}
++    @Test void coordinatesCanBeDisabled() throws Exception {var config=new org.bukkit.configuration.file.YamlConfiguration();config.set("show-coordinates-on-rent",false);field("config",config);manager.click(event);tasks.getFirst().run();verify(gateway,never()).location(any());}
++
+ }

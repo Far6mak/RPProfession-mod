@@ -1,0 +1,1116 @@
+--- a/NPCProfessions/pom.xml
++++ b/NPCProfessions/pom.xml
+@@ -6,7 +6,7 @@
+ 
+     <groupId>com.drun</groupId>
+     <artifactId>NPCProfessions</artifactId>
+-    <version>1.3.1-runes</version>
++    <version>1.4.0-housing</version>
+     <packaging>jar</packaging>
+     <name>NPCProfessions</name>
+ 
+@@ -30,6 +30,7 @@
+     </repositories>
+ 
+     <dependencies>
++        <dependency><groupId>net.alex9849</groupId><artifactId>advancedregionmarket</artifactId><version>3.5.5</version><scope>system</scope><systemPath>${project.basedir}/../build-support/api/advancedregionmarket-3.5.5.jar</systemPath></dependency>
+         <dependency><groupId>maven.modrinth</groupId><artifactId>vault-2.0-economy-plugins</artifactId><version>nEmMQYJq</version><scope>provided</scope></dependency>
+         <dependency><groupId>org.xerial</groupId><artifactId>sqlite-jdbc</artifactId><version>3.46.1.3</version></dependency>
+         <dependency>
+--- a/NPCProfessions/src/main/java/com/drun/npcprofessions/NPCProfessionsPlugin.java
++++ b/NPCProfessions/src/main/java/com/drun/npcprofessions/NPCProfessionsPlugin.java
+@@ -44,6 +44,7 @@
+ 
+ 	private final Map<UUID, PendingResignation> pendingResignations = new ConcurrentHashMap<>();
+ 
++	private com.drun.npcprofessions.housing.HousingManager housing;
+ 	private com.drun.npcprofessions.shop.ShopManager shops;
+     public com.drun.npcprofessions.shop.ShopManager getShops(){return shops;}
+     private String confirmWord;
+@@ -62,6 +63,7 @@
+         try { shops=new com.drun.npcprofessions.shop.ShopManager(this); }
+         catch(Exception|LinkageError e){getLogger().severe("Shop startup failed; disabling NPCProfessions: "+e);getServer().getPluginManager().disablePlugin(this);return;}
+ 
++		housing=new com.drun.npcprofessions.housing.HousingManager(this);
+ 		getServer().getPluginManager().registerEvents(this, this);
+ 
+ 		final var adminCommand = getCommand("rppadmin");
+@@ -86,6 +88,7 @@
+ 	public void onDisable() {
+ 		saveCooldowns();
+ 		this.pendingResignations.clear();
++        if(housing!=null)housing.close();
+         if(shops!=null)try{shops.close();}catch(Exception e){getLogger().severe("Shop close: "+e);}
+ 	}
+ 
+@@ -121,6 +124,7 @@
+ 				Math.max(1, Math.min(300, getConfig().getLong("confirm-timeout-seconds", 20))) * 1000L;
+ 
+ 		if(shops!=null) shops.reload();
++        if(housing!=null)housing.reload();
+ 
+ 		this.cooldownMillis =
+ 				Math.max(0, Math.min(36500, getConfig().getLong("resign-cooldown-days", 7)))
+@@ -226,6 +230,7 @@
+ 	public void onNpcRightClick(
+ 			final net.citizensnpcs.api.event.NPCRightClickEvent event
+ 	) {
++		if(housing!=null&&housing.handles(event.getNPC().getUniqueId())){event.setCancelled(true);housing.open(event.getClicker());return;}
+ 		final String npcName = ChatColor.stripColor(event.getNPC().getName()).trim()
+ 				.toLowerCase(Locale.ROOT);
+ 
+@@ -242,6 +247,12 @@
+ 				)
+ 		);
+ 	}
++
++    public boolean isProfessionNpc(net.citizensnpcs.api.npc.NPC npc){
++        String name=ChatColor.stripColor(npc.getName()).trim().toLowerCase(Locale.ROOT);
++        String profession=shops==null?npcProfessions.get(name):shops.profession(npc.getId(),npcProfessions.get(name));
++        return profession!=null&&!profession.isBlank();
++    }
+ 
+ 	/*
+ 	 * MENU CLICKS
+--- a/NPCProfessions/src/main/java/com/drun/npcprofessions/housing/ArmRentalGateway.java
++++ b/NPCProfessions/src/main/java/com/drun/npcprofessions/housing/ArmRentalGateway.java
+@@ -0,0 +1,30 @@
++package com.drun.npcprofessions.housing;
++import net.alex9849.arm.AdvancedRegionMarket;
++import net.alex9849.arm.regions.*;
++import org.bukkit.Bukkit;
++import org.bukkit.entity.Player;
++/** ARM owns all money, owners and expiry. Never debit Vault a second time here. */
++public final class ArmRentalGateway implements RentalGateway {
++    private AdvancedRegionMarket arm(){
++        var plugin=Bukkit.getPluginManager().getPlugin("AdvancedRegionMarket");
++        if(!(plugin instanceof AdvancedRegionMarket api)||!api.isEnabled()||!api.getDescription().getVersion().equals("3.5.5")||api.getRegionManager()==null)return null;
++        return api;
++    }
++    public boolean ready(){try{return arm()!=null;}catch(RuntimeException|LinkageError e){return false;}}
++    public RentalOffer quote(HousingEntry entry){
++        AdvancedRegionMarket api=arm();if(api==null)return null;
++        Region region=api.getRegionManager().getRegionByNameAndWorld(entry.region(),entry.world());
++        if(!(region instanceof RentRegion rent)||!rent.isBuyable()||rent.isSold()||rent.isProtectionOfContinuance())return null;
++        try{return new RentalOffer(entry,rent.getPricePerPeriod(),rent.getExtendTime(),rent.getMaxExtendTime(),rent);}
++        catch(IllegalArgumentException invalid){return null;}
++    }
++    public boolean rent(Player player,RentalOffer offer) throws Exception {
++        if(!player.hasPermission("arm.member.buy"))throw new IllegalStateException("Нет разрешения arm.member.buy на оформление аренды.");
++        RentalOffer current=quote(offer.entry());
++        if(!offer.sameTerms(current))throw new IllegalStateException("Объект уже занят или условия изменились. Откройте список заново.");
++        // The actual ARM buy method performs permission/limit/event/balance checks and starts a timed lease for RentRegion.
++        RentRegion region=(RentRegion)current.identity();
++        region.buy(player);
++        return region.isSold()&&region.getRegion().hasOwner(player.getUniqueId());
++    }
++}
+--- a/NPCProfessions/src/main/java/com/drun/npcprofessions/housing/HousingEntry.java
++++ b/NPCProfessions/src/main/java/com/drun/npcprofessions/housing/HousingEntry.java
+@@ -0,0 +1,11 @@
++package com.drun.npcprofessions.housing;
++import java.util.*;
++public record HousingEntry(String world, String region, String category, String name, List<String> description) {
++    public HousingEntry {
++        if(world==null||world.isBlank()||region==null||!region.matches("[A-Za-z0-9_-]+"))throw new IllegalArgumentException("Некорректный мир или ID региона");
++        if(!Set.of("houses","rooms").contains(category))throw new IllegalArgumentException("Категория: houses или rooms");
++        if(name==null||name.isBlank())name=region;
++        description=List.copyOf(description);
++    }
++    public String key(){return world.toLowerCase(Locale.ROOT)+"/"+region.toLowerCase(Locale.ROOT);}
++}
+--- a/NPCProfessions/src/main/java/com/drun/npcprofessions/housing/HousingManager.java
++++ b/NPCProfessions/src/main/java/com/drun/npcprofessions/housing/HousingManager.java
+@@ -0,0 +1,223 @@
++package com.drun.npcprofessions.housing;
++
++import com.drun.npcprofessions.NPCProfessionsPlugin;
++import com.gilles_m.rp_professions.economy.RuneCurrency;
++import net.citizensnpcs.api.CitizensAPI;
++import org.bukkit.*;
++import org.bukkit.command.*;
++import org.bukkit.configuration.file.YamlConfiguration;
++import org.bukkit.entity.Player;
++import org.bukkit.event.*;
++import org.bukkit.event.inventory.*;
++import org.bukkit.event.server.*;
++import org.bukkit.inventory.*;
++import org.bukkit.scheduler.BukkitTask;
++import java.io.File;
++import java.nio.file.*;
++import java.util.*;
++import java.util.function.Consumer;
++
++/** Main-thread GUI and catalogue. Never stores money or region ownership. */
++public final class HousingManager implements Listener, CommandExecutor, AutoCloseable {
++    private final NPCProfessionsPlugin plugin;
++    private final File file;
++    private YamlConfiguration config;
++    private List<HousingEntry> entries=List.of();
++    private UUID npc;
++    private boolean enabled,onlyRent;
++    private long epoch;
++    private RentalGateway gateway;
++    private Listener guard;
++    private BukkitTask task;
++    private final Map<UUID,HousingView> views=new HashMap<>();
++    private final Map<UUID,RentalOffer> expected=new HashMap<>();
++
++    public HousingManager(NPCProfessionsPlugin plugin){
++        this.plugin=plugin;file=new File(plugin.getDataFolder(),"housing.yml");
++        if(!file.exists())plugin.saveResource("housing.yml",false);
++        var command=plugin.getCommand("rpphousing");if(command!=null)command.setExecutor(this);
++        plugin.getServer().getPluginManager().registerEvents(this,plugin);
++        reload();
++    }
++    public boolean reload(){
++        enabled=false;epoch++;closeViews();entries=List.of();npc=null;
++        if(task!=null){task.cancel();task=null;}
++        try{
++            var loaded=new YamlConfiguration();loaded.load(file);
++            List<HousingEntry> parsed=new ArrayList<>();Set<String> keys=new HashSet<>();
++            if(!loaded.isList("regions"))throw new IllegalArgumentException("regions должен быть YAML-списком, например regions: []");
++            List<?> raw=loaded.getList("regions",List.of());
++            for(Object object:raw){
++                if(!(object instanceof Map<?,?> row))throw new IllegalArgumentException("regions должен быть списком объектов");
++                Object desc=row.get("description");List<String> lines=new ArrayList<>();
++                if(desc!=null){if(!(desc instanceof List<?> list))throw new IllegalArgumentException("description должен быть списком строк");for(Object line:list){if(!(line instanceof String s))throw new IllegalArgumentException("description содержит не строку");lines.add(s);}}
++                var entry=new HousingEntry(string(row,"world"),string(row,"region"),string(row,"category"),row.get("name") instanceof String s?s:string(row,"region"),lines);
++                if(!keys.add(entry.key()))throw new IllegalArgumentException("Повтор региона: "+entry.key());parsed.add(entry);
++            }
++            String id=loaded.getString("npc-uuid","");if(!id.isBlank())npc=UUID.fromString(id);
++            entries=List.copyOf(parsed);config=loaded;onlyRent=loaded.getBoolean("rental-only",true);enabled=loaded.getBoolean("enabled",true);
++            connect();
++            long ticks=Math.max(10,Math.min(200,loaded.getLong("refresh-ticks",20)));
++            task=plugin.getServer().getScheduler().runTaskTimer(plugin,this::tick,ticks,ticks);
++            return true;
++        }catch(Exception|LinkageError e){plugin.getLogger().severe("Housing disabled: "+e);return false;}
++    }
++    private static String string(Map<?,?> row,String key){if(!(row.get(key) instanceof String s)||s.isBlank())throw new IllegalArgumentException("Не заполнено "+key);return s;}
++    private void connect(){
++        if(!plugin.getServer().getPluginManager().isPluginEnabled("AdvancedRegionMarket")){gateway=null;return;}
++        try{
++            gateway=new ArmRentalGateway();
++            if(guard==null){guard=new RentalOnlyGuard(this);plugin.getServer().getPluginManager().registerEvents(guard,plugin);}
++            if(!gateway.ready())plugin.getLogger().warning("Housing requires enabled AdvancedRegionMarket 3.5.5 with a loaded region manager.");
++        }catch(RuntimeException|LinkageError e){gateway=null;plugin.getLogger().warning("ARM housing integration unavailable: "+e);}
++    }
++    public boolean handles(UUID id){return enabled&&npc!=null&&npc.equals(id);}
++    public boolean ready(){return enabled&&gateway!=null&&gateway.ready();}
++    public boolean rentalOnly(){return ready()&&onlyRent;}
++    public RentalOffer quote(HousingEntry entry){return ready()?gateway.quote(entry):null;}
++    public RentalOffer expected(UUID viewer){return expected.get(viewer);}
++    private String category(String id){return config.getString("categories."+id+".name",id.equals("houses")?"Частные дома":"Комнаты в общежитии");}
++    private static String color(String s){return ChatColor.translateAlternateColorCodes('&',s);}
++    private void access(Player p){
++        if(!p.hasPermission("rpphousing.use"))throw new IllegalStateException("Нет доступа к городскому жилью.");
++        if(!ready())throw new IllegalStateException("Аренда временно недоступна. Проверьте загрузку ARM 3.5.5.");
++    }
++    public void open(Player player){try{openRoot(player);}catch(Exception|LinkageError e){error(player,e);}}
++    private HousingView view(Player p,HousingView.Mode mode,String category,int page,RentalOffer offer,String title){return new HousingView(p.getUniqueId(),epoch,mode,category,page,offer,color(title));}
++    private void show(Player p,HousingView view){p.openInventory(view.getInventory());views.put(p.getUniqueId(),view);}
++    private void openRoot(Player p){
++        access(p);var v=view(p,HousingView.Mode.ROOT,null,0,null,config.getString("title","&6Городское жильё"));
++        item(v,11,Material.OAK_DOOR,"&6"+category("houses"),List.of("&7Свободных: &f"+available("houses").size(),"&eВыбрать дом в аренду"));
++        item(v,15,Material.WHITE_BED,"&6"+category("rooms"),List.of("&7Свободных: &f"+available("rooms").size(),"&eВыбрать комнату в аренду"));
++        item(v,22,Material.BARRIER,"&cЗакрыть",List.of());show(p,v);
++    }
++    private List<RentalOffer> available(String category){
++        List<RentalOffer> result=new ArrayList<>();
++        for(var e:entries)if(e.category().equals(category)){var offer=quote(e);if(offer!=null)result.add(offer);}
++        return result;
++    }
++    private void openList(Player p,String category,int page){
++        access(p);List<RentalOffer> offers=available(category);int last=Math.max(0,(offers.size()-1)/45);
++        var v=view(p,HousingView.Mode.LIST,category,Math.max(0,Math.min(last,page)),null,"&6"+category(category));
++        fillList(v,offers);show(p,v);
++    }
++    private void fillList(HousingView v,List<RentalOffer> offers){
++        v.getInventory().clear();v.slots.clear();int start=v.page*45;
++        for(int i=start;i<Math.min(start+45,offers.size());i++){var offer=offers.get(i);int slot=i-start;v.slots.put(slot,offer);offerItem(v,slot,offer,"&eНажмите, чтобы проверить условия");}
++        if(v.slots.isEmpty())item(v,22,Material.PAPER,"&7Свободных вариантов нет",List.of("&7Вернитесь позже или обновите список."));
++        if(v.page>0)item(v,45,Material.ARROW,"&eПредыдущая страница",List.of());
++        item(v,49,Material.OAK_DOOR,"&eВыбор категории",List.of());
++        item(v,50,Material.CLOCK,"&aОбновить",List.of("&7Страница "+(v.page+1)));
++        if(start+45<offers.size())item(v,53,Material.ARROW,"&eСледующая страница",List.of());
++    }
++    private void openConfirm(Player p,RentalOffer displayed){
++        access(p);var current=quote(displayed.entry());
++        if(!displayed.sameTerms(current))throw new IllegalStateException("Объект занят или условия изменились. Откройте список заново.");
++        var v=view(p,HousingView.Mode.CONFIRM,displayed.entry().category(),0,displayed,"&6Подтверждение аренды");
++        offerItem(v,13,displayed,"&7Это аренда, не постоянная покупка");
++        item(v,11,Material.LIME_CONCRETE,"&aАрендовать",List.of("&7Списать: &e"+RuneCurrency.format(displayed.price()),"&7За срок: &f"+RentalOffer.duration(displayed.period()),"&7Без автоматического списания следующих периодов","&7Подтверждение действует 30 секунд"));
++        item(v,15,Material.RED_CONCRETE,"&cОтмена",List.of("&7Деньги не будут списаны"));show(p,v);
++    }
++    private void offerItem(HousingView v,int slot,RentalOffer offer,String action){
++        var lines=new ArrayList<>(offer.entry().description());
++        lines.add("&7Цена за период: &e"+RuneCurrency.format(offer.price()));
++        lines.add("&7Срок: &f"+RentalOffer.duration(offer.period()));
++        lines.add("&7Макс. предоплата: &f"+RentalOffer.duration(offer.maxPrepay()));
++        lines.add("&8"+offer.entry().world()+" / "+offer.entry().region());lines.add(action);
++        item(v,slot,offer.entry().category().equals("houses")?Material.OAK_DOOR:Material.WHITE_BED,"&f"+offer.entry().name(),lines);
++    }
++    private static void item(HousingView v,int slot,Material material,String name,List<String> lore){
++        ItemStack stack=new ItemStack(material);var meta=stack.getItemMeta();meta.setDisplayName(color(name));meta.setLore(lore.stream().map(HousingManager::color).toList());stack.setItemMeta(meta);v.getInventory().setItem(slot,stack);
++    }
++    @EventHandler(priority=EventPriority.HIGHEST)
++    public void click(InventoryClickEvent event){
++        Inventory top=event.getView().getTopInventory();if(!(top.getHolder() instanceof HousingView v))return;
++        boolean cancelled=event.isCancelled();event.setCancelled(true);
++        if(!(event.getWhoClicked() instanceof Player p)||!v.viewer.equals(p.getUniqueId())||cancelled)return;
++        if(event.getClick()!=ClickType.LEFT||event.getClickedInventory()!=top||v.consumed||v.epoch!=epoch)return;
++        int slot=event.getRawSlot();Runnable action=null;
++        if(v.mode==HousingView.Mode.ROOT){if(slot==11)action=()->openList(p,"houses",0);else if(slot==15)action=()->openList(p,"rooms",0);else if(slot==22)action=p::closeInventory;}
++        else if(v.mode==HousingView.Mode.LIST){
++            RentalOffer offer=v.slots.get(slot);
++            if(offer!=null)action=()->openConfirm(p,offer);
++            else if(slot==45&&v.page>0)action=()->openList(p,v.category,v.page-1);
++            else if(slot==49)action=()->openRoot(p);
++            else if(slot==50)action=()->openList(p,v.category,v.page);
++            else if(slot==53)action=()->openList(p,v.category,v.page+1);
++        }else if(slot==11)action=()->confirm(p,v);else if(slot==15)action=()->openList(p,v.category,0);
++        if(action==null)return;v.consumed=true;Runnable selected=action;
++        plugin.getServer().getScheduler().runTask(plugin,()->{
++            if(!p.isOnline()||p.getOpenInventory().getTopInventory()!=v.getInventory()||v.epoch!=epoch)return;
++            try{selected.run();}catch(Exception|LinkageError e){p.closeInventory();error(p,e);}
++        });
++    }
++    private void confirm(Player p,HousingView v){
++        access(p);
++        if(System.currentTimeMillis()>v.expires)throw new IllegalStateException("Подтверждение истекло. Выберите жильё заново.");
++        if(!entries.contains(v.offer.entry())||!v.offer.sameTerms(quote(v.offer.entry())))throw new IllegalStateException("Объект занят или условия изменились. Деньги не списаны этим меню.");
++        p.closeInventory();expected.put(p.getUniqueId(),v.offer);
++        try{
++            if(gateway.rent(p,v.offer))p.sendMessage("§aАренда оформлена: "+v.offer.entry().name()+" §7на "+RentalOffer.duration(v.offer.period()));
++            else p.sendMessage("§eARM не подтвердил оформление аренды. Проверьте сообщение ARM.");
++        }catch(Exception|LinkageError e){error(p,e);}
++        finally{expected.remove(p.getUniqueId());}
++    }
++    @EventHandler(priority=EventPriority.HIGHEST) public void drag(InventoryDragEvent e){if(e.getView().getTopInventory().getHolder() instanceof HousingView)e.setCancelled(true);}
++    @EventHandler public void inventoryClose(InventoryCloseEvent e){if(e.getInventory().getHolder() instanceof HousingView v)views.remove(e.getPlayer().getUniqueId(),v);}
++    @EventHandler public void armEnabled(PluginEnableEvent e){if(e.getPlugin().getName().equals("AdvancedRegionMarket"))connect();}
++    @EventHandler public void armDisabled(PluginDisableEvent e){if(e.getPlugin().getName().equals("AdvancedRegionMarket")){gateway=null;epoch++;closeViews();}}
++    private void tick(){
++        for(var v:List.copyOf(views.values())){
++            Player p=plugin.getServer().getPlayer(v.viewer);
++            if(p==null||!p.isOnline()||p.getOpenInventory().getTopInventory()!=v.getInventory()){views.remove(v.viewer,v);continue;}
++            try{
++                access(p);
++                if(v.epoch!=epoch){p.closeInventory();continue;}
++                if(v.mode==HousingView.Mode.LIST&&!v.consumed){
++                    var offers=available(v.category);int last=Math.max(0,(offers.size()-1)/45);
++                    if(v.page>last)openList(p,v.category,last);else fillList(v,offers);
++                }
++                if(v.mode==HousingView.Mode.CONFIRM&&(System.currentTimeMillis()>v.expires||!v.offer.sameTerms(quote(v.offer.entry())))){
++                    p.closeInventory();p.sendMessage("§eСрок подтверждения истёк или доступность/условия изменились. Откройте меню заново.");
++                }
++            }catch(Exception|LinkageError e){p.closeInventory();error(p,e);}
++        }
++    }
++    private void closeViews(){for(var v:List.copyOf(views.values())){var p=plugin.getServer().getPlayer(v.viewer);if(p!=null&&p.getOpenInventory().getTopInventory()==v.getInventory())p.closeInventory();}views.clear();}
++    private void error(CommandSender sender,Throwable e){String message=e.getMessage();sender.sendMessage("§cАренда: "+(message==null?"операция недоступна, обратитесь к администратору":message));if(!(e instanceof IllegalArgumentException)&&!(e instanceof IllegalStateException)&&!(e.getClass().getName().startsWith("net.alex9849.arm.exceptions.")))plugin.getLogger().warning("Housing operation: "+e);}
++    private void edit(Consumer<YamlConfiguration> change) throws Exception {
++        var copy=new YamlConfiguration();copy.load(file);change.accept(copy);
++        Path path=file.toPath(),temporary=Files.createTempFile(path.getParent(),"housing-",".tmp");
++        try{Files.writeString(temporary,copy.saveToString());try{Files.move(temporary,path,StandardCopyOption.REPLACE_EXISTING,StandardCopyOption.ATOMIC_MOVE);}catch(AtomicMoveNotSupportedException unsupported){Files.move(temporary,path,StandardCopyOption.REPLACE_EXISTING);}}
++        finally{Files.deleteIfExists(temporary);}
++        if(!reload())throw new IllegalStateException("Конфигурация сохранена, но не загружена. Проверьте лог.");
++    }
++    @Override public boolean onCommand(CommandSender sender,Command command,String label,String[] args){
++        if(!sender.hasPermission("rpphousing.admin")){sender.sendMessage("§cНет прав.");return true;}
++        try{
++            if(args.length==1&&args[0].equalsIgnoreCase("reload")){if(!reload())throw new IllegalStateException("Ошибка housing.yml: проверьте лог. Файл не перезаписан.");sender.sendMessage("§aНастройки аренды обновлены.");return true;}
++            if(args.length==1&&args[0].equalsIgnoreCase("preview")&&sender instanceof Player p){openRoot(p);return true;}
++            if(args.length==1&&args[0].equalsIgnoreCase("status")){sender.sendMessage("§eАренда: "+(ready()?"ARM подключён":"недоступна")+"; NPC UUID: "+(npc==null?"не назначен":npc)+"; объектов: "+entries.size()+"; rental-only: "+onlyRent);return true;}
++            if(args.length==2&&args[0].equalsIgnoreCase("bind")){
++                var selected=CitizensAPI.getNPCRegistry().getById(Integer.parseInt(args[1]));if(selected==null)throw new IllegalArgumentException("NPC с таким ID не найден.");
++                if(plugin.isProfessionNpc(selected))throw new IllegalArgumentException("Этот NPC уже связан с профессией/магазином. Создайте отдельного распорядителя.");
++                edit(c->c.set("npc-uuid",selected.getUniqueId().toString()));sender.sendMessage("§aРаспорядитель привязан к NPC "+selected.getId()+" (по UUID).");return true;
++            }
++            if(args.length>=4&&args[0].equalsIgnoreCase("add")){
++                var entry=new HousingEntry(args[2],args[3],args[1],args.length>4?String.join(" ",Arrays.copyOfRange(args,4,args.length)):args[3],List.of());
++                if(!ready())throw new IllegalStateException("ARM 3.5.5 должен быть включён.");
++                if(quote(entry)==null)throw new IllegalArgumentException("Не найден свободный RENT-регион с корректными ценой и сроком. SELL/CONTRACT не принимаются.");
++                if(entries.stream().anyMatch(e->e.key().equals(entry.key())))throw new IllegalArgumentException("Регион уже добавлен в каталог.");
++                edit(c->{var list=new ArrayList<>(c.getMapList("regions"));Map<String,Object> row=new LinkedHashMap<>();row.put("world",entry.world());row.put("region",entry.region());row.put("category",entry.category());row.put("name",entry.name());row.put("description",entry.description());list.add(row);c.set("regions",list);});sender.sendMessage("§aВ каталог добавлено: "+entry.name());return true;
++            }
++            if(args.length==3&&args[0].equalsIgnoreCase("remove")){
++                var probe=new HousingEntry(args[1],args[2],"houses",args[2],List.of());
++                if(entries.stream().noneMatch(e->e.key().equals(probe.key())))throw new IllegalArgumentException("Регион отсутствует в каталоге.");
++                edit(c->{var list=new ArrayList<>(c.getMapList("regions"));list.removeIf(m->String.valueOf(m.get("world")).equalsIgnoreCase(args[1])&&String.valueOf(m.get("region")).equalsIgnoreCase(args[2]));c.set("regions",list);});sender.sendMessage("§aРегион убран только из каталога NPC; данные ARM сохранены.");return true;
++            }
++            sender.sendMessage("§e/rpphousing bind <NPC_ID> | add <houses|rooms> <world> <region> [название] | remove <world> <region> | preview | status | reload");
++        }catch(Exception|LinkageError e){error(sender,e);}
++        return true;
++    }
++    public void close(){enabled=false;epoch++;if(task!=null)task.cancel();closeViews();expected.clear();HandlerList.unregisterAll(this);if(guard!=null)HandlerList.unregisterAll(guard);}
++}
+--- a/NPCProfessions/src/main/java/com/drun/npcprofessions/housing/HousingView.java
++++ b/NPCProfessions/src/main/java/com/drun/npcprofessions/housing/HousingView.java
+@@ -0,0 +1,23 @@
++package com.drun.npcprofessions.housing;
++import org.bukkit.Bukkit;
++import org.bukkit.inventory.*;
++import java.util.*;
++public final class HousingView implements InventoryHolder {
++    public enum Mode { ROOT, LIST, CONFIRM }
++    public final UUID viewer;
++    public final long epoch;
++    public final Mode mode;
++    public final String category;
++    public final int page;
++    public final RentalOffer offer;
++    public final long expires;
++    public final Map<Integer,RentalOffer> slots=new HashMap<>();
++    public boolean consumed;
++    private final Inventory inventory;
++    public HousingView(UUID viewer,long epoch,Mode mode,String category,int page,RentalOffer offer,String title){
++        this.viewer=viewer;this.epoch=epoch;this.mode=mode;this.category=category;this.page=Math.max(0,page);this.offer=offer;
++        expires=System.currentTimeMillis()+30000;
++        inventory=Bukkit.createInventory(this,mode==Mode.LIST?54:27,title);
++    }
++    public Inventory getInventory(){return inventory;}
++}
+--- a/NPCProfessions/src/main/java/com/drun/npcprofessions/housing/RentalGateway.java
++++ b/NPCProfessions/src/main/java/com/drun/npcprofessions/housing/RentalGateway.java
+@@ -0,0 +1,7 @@
++package com.drun.npcprofessions.housing;
++import org.bukkit.entity.Player;
++public interface RentalGateway {
++    boolean ready();
++    RentalOffer quote(HousingEntry entry);
++    boolean rent(Player player,RentalOffer offer) throws Exception;
++}
+--- a/NPCProfessions/src/main/java/com/drun/npcprofessions/housing/RentalOffer.java
++++ b/NPCProfessions/src/main/java/com/drun/npcprofessions/housing/RentalOffer.java
+@@ -0,0 +1,15 @@
++package com.drun.npcprofessions.housing;
++import java.math.BigDecimal;
++public record RentalOffer(HousingEntry entry, double price, long period, long maxPrepay, Object identity) {
++    public RentalOffer {
++        if(!Double.isFinite(price)||price<0||BigDecimal.valueOf(price).stripTrailingZeros().scale()>2||period<=0||maxPrepay<period||identity==null)
++            throw new IllegalArgumentException("Некорректные условия аренды (нужны точность до сотых, положительный срок и максимальный срок не меньше периода)");
++    }
++    public boolean sameTerms(RentalOffer other){return other!=null&&entry.equals(other.entry)&&identity==other.identity&&Double.compare(price,other.price)==0&&period==other.period&&maxPrepay==other.maxPrepay;}
++    public static String duration(long millis){
++        if(millis<=0)return "—";
++        long seconds=millis/1000,days=seconds/86400,hours=seconds%86400/3600,minutes=seconds%3600/60,rest=seconds%60;
++        StringBuilder s=new StringBuilder();if(days>0)s.append(days).append(" д. ");if(hours>0)s.append(hours).append(" ч. ");if(minutes>0)s.append(minutes).append(" мин. ");if(rest>0)s.append(rest).append(" сек. ");
++        return s.isEmpty()?millis+" мс":s.toString().trim();
++    }
++}
+--- a/NPCProfessions/src/main/java/com/drun/npcprofessions/housing/RentalOnlyGuard.java
++++ b/NPCProfessions/src/main/java/com/drun/npcprofessions/housing/RentalOnlyGuard.java
+@@ -0,0 +1,20 @@
++package com.drun.npcprofessions.housing;
++import net.alex9849.arm.events.PreBuyEvent;
++import net.alex9849.arm.regions.RentRegion;
++import org.bukkit.event.*;
++/** Includes direct /arm buy and signs, not only this GUI. No op bypass. */
++public final class RentalOnlyGuard implements Listener {
++    private final HousingManager housing;
++    public RentalOnlyGuard(HousingManager housing){this.housing=housing;}
++    @EventHandler(priority=EventPriority.HIGHEST,ignoreCancelled=true)
++    public void preBuy(PreBuyEvent event){
++        if(housing.rentalOnly()&&!(event.getRegion() instanceof RentRegion)){
++            event.setCancelled(true);event.getBuyer().sendMessage("§cВ городе доступна только аренда. Этот регион должен быть настроен в ARM как RENT.");
++            return;
++        }
++        RentalOffer expected=housing.expected(event.getBuyer().getUniqueId());
++        if(expected!=null&&(!expected.sameTerms(housing.quote(expected.entry()))||expected.identity()!=event.getRegion())){
++            event.setCancelled(true);event.getBuyer().sendMessage("§cУсловия аренды изменились. Подтвердите их заново.");
++        }
++    }
++}
+--- a/NPCProfessions/src/main/resources/housing.yml
++++ b/NPCProfessions/src/main/resources/housing.yml
+@@ -0,0 +1,25 @@
++# Городское жильё: только аренда через ARM 3.5.5.
++# Файл создаётся один раз; существующие настройки не перезаписываются.
++enabled: true
++# Блокирует постоянную продажу и CONTRACT во всём ARM, включая /arm buy и таблички.
++# Существующие владения НЕ сбрасывает. Для полной остановки модуля: enabled: false.
++rental-only: true
++# Привязать командой /rpphousing bind <NPC_ID>. Сохраняется UUID, а не имя NPC.
++npc-uuid: ""
++title: "&6Городское жильё"
++refresh-ticks: 20
++categories:
++  houses:
++    name: "Частные дома"
++  rooms:
++    name: "Комнаты в общежитии"
++# Каждый объект должен УЖЕ существовать в ARM как RENT, не SELL и не CONTRACT.
++# Цена, срок и максимальная предоплата читаются из ARM, не из этого файла.
++# Пример записи (раскомментировать только для реального арендного региона):
++# - world: world
++#   region: house_01
++#   category: houses
++#   name: "Дом у кузницы"
++#   description:
++#   - "&7Кузнечный переулок, дом 1"
++regions: []
+--- a/NPCProfessions/src/main/resources/plugin.yml
++++ b/NPCProfessions/src/main/resources/plugin.yml
+@@ -9,9 +9,15 @@
+   - RPProfessions
+   - Citizens
+ 
+-softdepend: [Vault]
++softdepend: [Vault, AdvancedRegionMarket]
+ 
+ permissions:
++  rpphousing.use:
++    description: Access the rental housing NPC menu
++    default: true
++  rpphousing.admin:
++    description: Configure the housing NPC and catalogue
++    default: op
+   rppshop.admin:
+     description: Shop recovery and operation journal
+     default: op
+@@ -25,6 +31,10 @@
+     default: op
+ 
+ commands:
++  rpphousing:
++    description: Rental housing catalogue administration
++    permission: rpphousing.admin
++    usage: /rpphousing status
+   rppshop:
+     description: Shops and archived stock
+     usage: /rppshop storage
+--- a/README.md
++++ b/README.md
+@@ -1,3 +1,7 @@
++# Последнее обновление: городской распорядитель жилья
++
++Актуальная установка: UPDATE_HOUSING_RU.md. Проверки: TEST_HOUSING_RU.md. Ниже сохранена документация предыдущих этапов.
++
+ # Последнее обновление: баланс и Руны
+ 
+ Инструкция актуальной сборки: UPDATE_RUNES_RU.md. Проверки: TEST_RUNES_RU.md. Предыдущая документация ниже относится к предыдущим этапам.
+--- a/TEST_HOUSING_RU.md
++++ b/TEST_HOUSING_RU.md
+@@ -0,0 +1,19 @@
++# Автоматические проверки меню жилья
++
++Команда: JAVA_HOME=/path/to/jdk21 python build_patch.py
++Лог: reports/housing-build.log.
++
++Результат текущей сборки: 186 Java-тестов и 23 теста конфигураций прошли, ошибок нет.
++
++Добавлены 54 Java-теста:
++- 10 тестов HousingEntry/RentalOffer: мир+ID, категории, неизменяемое описание, точность цены, сроки и полное сравнение подтверждённых условий.
++- 18 тестов адаптера ARM: свободный RENT, скрытие SELL/CONTRACT/занятых/защищённых/невалидных, выключенный/неподдерживаемый ARM, изменения цены/срока, права, ровно один вызов ARM buy, отмена ARM, исключения без повтора и два игрока с одной старой котировкой.
++- 6 тестов запрета постоянных покупок и проверки условий в PreBuyEvent; модуль не повышает лимиты и не устанавливает noMoneyTransfer.
++- 14 тестов GUI: чужой зритель, ранняя отмена, перенос из нижнего инвентаря, shift/цифры/offhand/double/drop/right/middle, drag, отложенное действие, один вызов при двойном подтверждении, закрытие/выход/reload/истечение/потеря прав/занятие объекта.
++- 6 тестов конфигурации: сохранность файлов, некорректный YAML/категория/список, дубликаты, удаление только из каталога; отдельный classloader блокирует все ARM-классы и проверяет безопасную загрузку модуля без ARM.
++
++Дополнительно два новых теста YAML проверяют rental-only, пустой каталог, две категории, optional ARM, права команд и обычных игроков. Все прежние тесты профессий, защиты крафта, SQLite-складов, торговых операций, валюты и скорборда сохранены.
++
++Что это подтверждает: компиляцию Java 21 против Paper 1.21.4 API, совместимость используемых сигнатур с ARM 3.5.5, логику интеграции, запреты небезопасных действий и регрессионные проверки.
++
++Что НЕ проверено здесь: реальное окно клиента Minecraft, взаимодействие всех установленных плагинов, фактическое списание в живом Vault2, WorldGuard-владение/сроки/схематики на вашем мире. ARM и серверные объекты в новых интеграционных тестах заменены mock-объектами; прежние складские тесты используют настоящую временную SQLite. Перед запуском для игроков выполните сценарии из UPDATE_HOUSING_RU.md.
+--- a/UPDATE_HOUSING_RU.md
++++ b/UPDATE_HOUSING_RU.md
+@@ -0,0 +1,152 @@
++# Городской распорядитель жилья — Paper 1.21.4 / Java 21
++
++## Что добавлено
++
++NPCProfessions 1.4.0-housing добавляет отдельного NPC-распорядителя на Citizens:
++
++1. Правый клик по NPC → две категории: «Частные дома» и «Комнаты в общежитии».
++2. Категория → только свободные объекты, по 45 на страницу. Занятые и защищённые объекты скрыты. Открытый список обновляется раз в секунду при стандартном refresh-ticks: 20.
++3. Предмет показывает название, описание, цену за период в Рунах, срок и максимальную предоплату.
++4. Выбор объекта → отдельное подтверждение на 30 секунд. Вход в меню и выбор категории ничего не списывают.
++5. Подтверждение → повторные проверки региона, его типа, цены, срока, максимальной предоплаты и прав. Аренду оформляет сам ARM. Наш модуль не списывает деньги второй раз и не ведёт отдельные счета/владельцев.
++
++Это ТОЛЬКО обычная предоплаченная аренда ARM типа RENT. Постоянная продажа SELL и автоматически продлеваемые CONTRACT исключены. Автоматического списания следующих периодов этим модулем нет. Продление, истечение срока, возврат/сброс постройки и лимиты остаются под управлением ARM и его настроек.
++
++По умолчанию rental-only: true также отменяет PreBuyEvent для не-RENT регионов во всём ARM: нельзя обойти меню обычной постоянной покупкой через /arm buy или табличку, в том числе с OP. Существующие владения НЕ изменяются. Прямые административные действия с владельцами и сторонние плагины этот модуль не заменяет.
++
++Все прежние функции профессий, NPC-магазинов, складов, прокачки и скорборда с балансом сохранены. RPProfessions 1.7.4-runes и ForgeGuard 1.2.1-fixed не менялись.
++
++## Совместимость
++
++Проверочная сборка рассчитана на Paper 1.21.4, Java 21, AdvancedRegionMarket 3.5.5, Citizens, WorldGuard/WorldEdit и установленную экономику Vault2. ARM других версий намеренно не принимается до проверки совместимости API.
++
++ARM API и Vault не встроены в NPCProfessions JAR: на сервере должны стоять самостоятельные плагины. При отсутствии ARM профессии и магазины продолжают работать, а меню жилья сообщает о недоступности. Некорректный housing.yml не перезаписывается пустым файлом.
++
++## Установка обновления
++
++1. Полностью остановить сервер. Сделать резервные копии папок RPProfessions, NPCProfessions, AdvancedRegionMarket, Citizens и Vault.
++2. Удалить ТОЛЬКО старый JAR NPCProfessions. Установить NPCProfessions-1.4.0-housing.jar из папки plugins архива.
++3. Если прошлое обновление с балансом ещё не устанавливалось — также заменить старый основной JAR на включённый RPProfessions-1.7.4-runes.jar. Если он уже установлен, основной JAR менять не требуется: он идентичен предыдущему.
++4. Не удалять папки данных и не менять shops.db, player_data, cooldown, balances.yml, ключ купюр или regions.yml. ForgeGuard оставить прежним.
++5. Запустить сервер обычным запуском, НЕ /reload и НЕ PlugMan.
++
++Первый запуск создаст plugins/NPCProfessions/housing.yml. Каталог намеренно пустой: категории нельзя безопасно угадать из ID, а присланный ранее home — SELL, не RENT. Существующие регионы автоматически не конвертируются и не сбрасываются. Справочный файл в config-reference не нужно копировать поверх своего настроенного housing.yml.
++
++ВАЖНО: с включёнными enabled: true и rental-only: true постоянные покупки ARM блокируются, даже если каталог NPC ещё пустой. Отключение всего модуля через enabled: false или отключение rental-only возвращает обычное поведение ARM; это административная настройка.
++
++## 1. Создать отдельного NPC
++
++В игре от администратора:
++
++```text
++/npc create Распорядитель
++```
++
++Citizens сообщит числовой ID. Например, для ID 8:
++
++```text
++/rpphousing bind 8
++/rpphousing status
++```
++
++Хранится UUID NPC, а не имя, поэтому смена имени не ломает связь. Повторный bind заменяет единственного распорядителя, а не добавляет второго. Удаление и создание NPC заново создаст новый UUID — потребуется повторный bind. Нельзя назначить через bind NPC, уже связанного с профессией/магазином. Не добавляйте этому NPC дополнительные команды клика, открывающие другие меню.
++
++## 2. Подготовить НОВЫЙ дом без табличек
++
++Следующий пример — 200 Рун за 7 реальных дней, максимум 28 дней предоплаты. Это пример, а не установленная за вас цена. Выполнять в том мире, где находится дом.
++
++Сначала выделить точный объём дома WorldEdit с помощью //wand (для комнаты особенно важно не захватить чужой этаж), затем:
++
++```text
++/rg define house_01
++/arm add house_01 RENT
++/arm setprice house_01 200 7d 28d
++/arm info house_01
++/rpphousing add houses world house_01 Дом у кузницы
++```
++
++`world` заменить на фактическое имя мира. Регистрируется уже существующий WG-регион, затем он добавляется в ARM как RENT. Табличка не нужна ни для регистрации, ни для последующей аренды.
++
++Именно форма `/arm setprice ID ЦЕНА ПЕРИОД МАКСИМАЛЬНЫЙ_СРОК` задаёт фиксированные условия аренды в ARM 3.5.5. Сокращённую `/arm setprice ID 200` не использовать: она трактуется как имя AutoPrice.
++
++Для комнаты пример аналогичен:
++
++```text
++/rg define room_01
++/arm add room_01 RENT
++/arm setprice room_01 50 7d 28d
++/rpphousing add rooms world room_01 Комната 1
++```
++
++Если регион уже зарегистрирован в ARM — НЕ выполнять /arm add повторно. Для существующего RENT достаточно проверить цену/срок и выполнить /rpphousing add. Добавление командой допускает только свободный RENT с корректными условиями. Занятый существующий RENT можно включить в housing.yml вручную: пока он занят, он всё равно скрыт.
++
++Существующий SELL-регион home не станет RENT только от команды setprice и в меню не появится. Не удаляйте занятый регион/владельцев ради конвертации. Для переноса существующего SELL требуется отдельная проверка состояния и резервной копии. Это обновление такой миграции не выполняет.
++
++## 3. Названия и описания
++
++После добавления командой можно остановить сервер и дополнить housing.yml либо отредактировать его и выполнить /rpphousing reload. Пример элемента списка regions:
++
++```yaml
++regions:
++- world: world
++  region: house_01
++  category: houses
++  name: "Дом у кузницы"
++  description:
++  - "&7Кузнечный переулок, дом 1"
++  - "&7Небольшое жильё в ремесленном квартале"
++- world: world
++  region: room_01
++  category: rooms
++  name: "Комната 1"
++  description:
++  - "&7Общежитие у городских ворот"
++```
++
++Категории houses/rooms технические, их отображаемые названия меняются в categories. Цена и срок в housing.yml не хранятся — они читаются из ARM. Поддерживаются цена от 0 с точностью до сотых, положительный период и maxExtendTime не меньше периода. Некорректные предложения скрываются, а не показываются с округлённой ценой. Одинаковые ID в разных мирах различаются; один и тот же мир/регион нельзя добавить дважды.
++
++## Команды
++
++Администратор / OP, permission rpphousing.admin:
++
++```text
++/rpphousing bind <NPC_ID>
++/rpphousing add <houses|rooms> <world> <region> [название с пробелами]
++/rpphousing remove <world> <region>
++/rpphousing preview
++/rpphousing status
++/rpphousing reload
++```
++
++remove убирает только запись из каталога NPC, не удаляет регион ARM/WG и не выселяет арендатора. preview открывает меню администратору для проверки. /npcprofessions reload тоже перечитывает housing.yml, закрывает старые меню и аннулирует старые подтверждения.
++
++Обычным игрокам нужен доступ к NPC-меню rpphousing.use (default true) и право ARM arm.member.buy. Если последнее ещё не настроено, можно выдать через LuckPerms:
++
++```text
++/lp group default permission set arm.member.buy true
++```
++
++Не выдавайте игрокам OP, rpphousing.admin или arm.admin.bypasslimit. Лимиты количества объектов остаются лимитами ARM. Группы ограничений ARM назначаются правами arm.limit.ИМЯ_ГРУППЫ; настраивать их нужно по вашей политике сервера.
++
++Уже арендованное жильё не показывается среди свободных, в том числе текущему арендатору. Отдельной кнопки «Мои аренды»/продления в этом обновлении нет: исходный запрос — две категории свободных вариантов. Продление возможно штатно через ARM, например /arm extend house_01 в соответствующем мире, с разрешениями и условиями ARM.
++
++## Проверка после установки
++
++1. Проверить в логе NPCProfessions 1.4.0-housing и загрузку ARM 3.5.5.
++2. Проверить /rpphousing status и привязанный NPC UUID.
++3. Подготовить два свободных тестовых RENT, по одному в каждой категории, и добавить их в каталог.
++4. Обычным игроком, НЕ OP, проверить две кнопки, цену/срок, подтверждение и отмену. До подтверждения баланс меняться не должен.
++5. Снять тестовое жильё: сверить одно списание с /bal, владельца и срок в /arm info. Второй игрок должен перестать видеть его в списке примерно за секунду.
++6. Открыть подтверждение двумя игроками и подтвердить по очереди: второй должен получить отказ без второй успешной аренды.
++7. Изменить цену/срок во время открытого подтверждения: старое подтверждение должно стать недействительным. Проверить также нехватку денег, лимит ARM, закрытие меню и двойной клик.
++8. Убедиться, что существующий SELL отсутствует в меню и его обычная покупка заблокирована. Не использовать реальный занятый дом для разрушительных тестов возврата/истечения.
++9. Проверить истечение короткой ТЕСТОВОЙ аренды и поведение восстановления постройки именно с вашими настройками ARM.
++10. Проверить прежние профессии, магазины и скорборд после обновления.
++
++## Технические границы
++
++Расчёты, владение, сохранение и истечение — ответственность ARM/Vault. Мы вызываем штатный Region.buy для RentRegion один раз с реальным Player, без console-команд, OP-повышения и самостоятельного списания/возврата денег. Сохраняются проверки ARM и его PreBuyEvent. Не изменяются файлы ARM и его код.
++
++У ARM 3.5.5 в реализации buy есть собственное ограничение: он меняет владение и затем вызывает withdrawPlayer, не проверяя возвращённый EconomyResponse. Это обновление не исправляет этот внутренний порядок и не обещает атомарность при ошибке провайдера/краше сервера. При неожиданной ошибке операция не повторяется автоматически; администратору нужно сверить владельца и журнал экономики. Проверка нормальной оплаты и отказов на вашей реальной связке обязательна до открытия аренды всем игрокам.
++
++Полный Paper-сервер с Minecraft-клиентом здесь не запускался. Автономные проверки описаны в TEST_HOUSING_RU.md.
+--- a/build-support/api/ARM-LICENSE.txt
++++ b/build-support/api/ARM-LICENSE.txt
+@@ -0,0 +1,201 @@
++                                 Apache License
++                           Version 2.0, January 2004
++                        http://www.apache.org/licenses/
++
++   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
++
++   1. Definitions.
++
++      "License" shall mean the terms and conditions for use, reproduction,
++      and distribution as defined by Sections 1 through 9 of this document.
++
++      "Licensor" shall mean the copyright owner or entity authorized by
++      the copyright owner that is granting the License.
++
++      "Legal Entity" shall mean the union of the acting entity and all
++      other entities that control, are controlled by, or are under common
++      control with that entity. For the purposes of this definition,
++      "control" means (i) the power, direct or indirect, to cause the
++      direction or management of such entity, whether by contract or
++      otherwise, or (ii) ownership of fifty percent (50%) or more of the
++      outstanding shares, or (iii) beneficial ownership of such entity.
++
++      "You" (or "Your") shall mean an individual or Legal Entity
++      exercising permissions granted by this License.
++
++      "Source" form shall mean the preferred form for making modifications,
++      including but not limited to software source code, documentation
++      source, and configuration files.
++
++      "Object" form shall mean any form resulting from mechanical
++      transformation or translation of a Source form, including but
++      not limited to compiled object code, generated documentation,
++      and conversions to other media types.
++
++      "Work" shall mean the work of authorship, whether in Source or
++      Object form, made available under the License, as indicated by a
++      copyright notice that is included in or attached to the work
++      (an example is provided in the Appendix below).
++
++      "Derivative Works" shall mean any work, whether in Source or Object
++      form, that is based on (or derived from) the Work and for which the
++      editorial revisions, annotations, elaborations, or other modifications
++      represent, as a whole, an original work of authorship. For the purposes
++      of this License, Derivative Works shall not include works that remain
++      separable from, or merely link (or bind by name) to the interfaces of,
++      the Work and Derivative Works thereof.
++
++      "Contribution" shall mean any work of authorship, including
++      the original version of the Work and any modifications or additions
++      to that Work or Derivative Works thereof, that is intentionally
++      submitted to Licensor for inclusion in the Work by the copyright owner
++      or by an individual or Legal Entity authorized to submit on behalf of
++      the copyright owner. For the purposes of this definition, "submitted"
++      means any form of electronic, verbal, or written communication sent
++      to the Licensor or its representatives, including but not limited to
++      communication on electronic mailing lists, source code control systems,
++      and issue tracking systems that are managed by, or on behalf of, the
++      Licensor for the purpose of discussing and improving the Work, but
++      excluding communication that is conspicuously marked or otherwise
++      designated in writing by the copyright owner as "Not a Contribution."
++
++      "Contributor" shall mean Licensor and any individual or Legal Entity
++      on behalf of whom a Contribution has been received by Licensor and
++      subsequently incorporated within the Work.
++
++   2. Grant of Copyright License. Subject to the terms and conditions of
++      this License, each Contributor hereby grants to You a perpetual,
++      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
++      copyright license to reproduce, prepare Derivative Works of,
++      publicly display, publicly perform, sublicense, and distribute the
++      Work and such Derivative Works in Source or Object form.
++
++   3. Grant of Patent License. Subject to the terms and conditions of
++      this License, each Contributor hereby grants to You a perpetual,
++      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
++      (except as stated in this section) patent license to make, have made,
++      use, offer to sell, sell, import, and otherwise transfer the Work,
++      where such license applies only to those patent claims licensable
++      by such Contributor that are necessarily infringed by their
++      Contribution(s) alone or by combination of their Contribution(s)
++      with the Work to which such Contribution(s) was submitted. If You
++      institute patent litigation against any entity (including a
++      cross-claim or counterclaim in a lawsuit) alleging that the Work
++      or a Contribution incorporated within the Work constitutes direct
++      or contributory patent infringement, then any patent licenses
++      granted to You under this License for that Work shall terminate
++      as of the date such litigation is filed.
++
++   4. Redistribution. You may reproduce and distribute copies of the
++      Work or Derivative Works thereof in any medium, with or without
++      modifications, and in Source or Object form, provided that You
++      meet the following conditions:
++
++      (a) You must give any other recipients of the Work or
++          Derivative Works a copy of this License; and
++
++      (b) You must cause any modified files to carry prominent notices
++          stating that You changed the files; and
++
++      (c) You must retain, in the Source form of any Derivative Works
++          that You distribute, all copyright, patent, trademark, and
++          attribution notices from the Source form of the Work,
++          excluding those notices that do not pertain to any part of
++          the Derivative Works; and
++
++      (d) If the Work includes a "NOTICE" text file as part of its
++          distribution, then any Derivative Works that You distribute must
++          include a readable copy of the attribution notices contained
++          within such NOTICE file, excluding those notices that do not
++          pertain to any part of the Derivative Works, in at least one
++          of the following places: within a NOTICE text file distributed
++          as part of the Derivative Works; within the Source form or
++          documentation, if provided along with the Derivative Works; or,
++          within a display generated by the Derivative Works, if and
++          wherever such third-party notices normally appear. The contents
++          of the NOTICE file are for informational purposes only and
++          do not modify the License. You may add Your own attribution
++          notices within Derivative Works that You distribute, alongside
++          or as an addendum to the NOTICE text from the Work, provided
++          that such additional attribution notices cannot be construed
++          as modifying the License.
++
++      You may add Your own copyright statement to Your modifications and
++      may provide additional or different license terms and conditions
++      for use, reproduction, or distribution of Your modifications, or
++      for any such Derivative Works as a whole, provided Your use,
++      reproduction, and distribution of the Work otherwise complies with
++      the conditions stated in this License.
++
++   5. Submission of Contributions. Unless You explicitly state otherwise,
++      any Contribution intentionally submitted for inclusion in the Work
++      by You to the Licensor shall be under the terms and conditions of
++      this License, without any additional terms or conditions.
++      Notwithstanding the above, nothing herein shall supersede or modify
++      the terms of any separate license agreement you may have executed
++      with Licensor regarding such Contributions.
++
++   6. Trademarks. This License does not grant permission to use the trade
++      names, trademarks, service marks, or product names of the Licensor,
++      except as required for reasonable and customary use in describing the
++      origin of the Work and reproducing the content of the NOTICE file.
++
++   7. Disclaimer of Warranty. Unless required by applicable law or
++      agreed to in writing, Licensor provides the Work (and each
++      Contributor provides its Contributions) on an "AS IS" BASIS,
++      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
++      implied, including, without limitation, any warranties or conditions
++      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
++      PARTICULAR PURPOSE. You are solely responsible for determining the
++      appropriateness of using or redistributing the Work and assume any
++      risks associated with Your exercise of permissions under this License.
++
++   8. Limitation of Liability. In no event and under no legal theory,
++      whether in tort (including negligence), contract, or otherwise,
++      unless required by applicable law (such as deliberate and grossly
++      negligent acts) or agreed to in writing, shall any Contributor be
++      liable to You for damages, including any direct, indirect, special,
++      incidental, or consequential damages of any character arising as a
++      result of this License or out of the use or inability to use the
++      Work (including but not limited to damages for loss of goodwill,
++      work stoppage, computer failure or malfunction, or any and all
++      other commercial damages or losses), even if such Contributor
++      has been advised of the possibility of such damages.
++
++   9. Accepting Warranty or Additional Liability. While redistributing
++      the Work or Derivative Works thereof, You may choose to offer,
++      and charge a fee for, acceptance of support, warranty, indemnity,
++      or other liability obligations and/or rights consistent with this
++      License. However, in accepting such obligations, You may act only
++      on Your own behalf and on Your sole responsibility, not on behalf
++      of any other Contributor, and only if You agree to indemnify,
++      defend, and hold each Contributor harmless for any liability
++      incurred by, or claims asserted against, such Contributor by reason
++      of your accepting any such warranty or additional liability.
++
++   END OF TERMS AND CONDITIONS
++
++   APPENDIX: How to apply the Apache License to your work.
++
++      To apply the Apache License to your work, attach the following
++      boilerplate notice, with the fields enclosed by brackets "[]"
++      replaced with your own identifying information. (Don't include
++      the brackets!)  The text should be enclosed in the appropriate
++      comment syntax for the file format. We also recommend that a
++      file or class name and description of purpose be included on the
++      same "printed page" as the copyright notice for easier
++      identification within third-party archives.
++
++   Copyright [yyyy] [name of copyright owner]
++
++   Licensed under the Apache License, Version 2.0 (the "License");
++   you may not use this file except in compliance with the License.
++   You may obtain a copy of the License at
++
++       http://www.apache.org/licenses/LICENSE-2.0
++
++   Unless required by applicable law or agreed to in writing, software
++   distributed under the License is distributed on an "AS IS" BASIS,
++   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++   See the License for the specific language governing permissions and
++   limitations under the License.
+--- a/build-support/api/README.txt
++++ b/build-support/api/README.txt
+@@ -0,0 +1,4 @@
++AdvancedRegionMarket 3.5.5: compile/test only, never shaded into NPCProfessions.
++Source: https://github.com/alex9849/advanced-region-market/releases/tag/3.5.5
++License: Apache-2.0 (upstream LICENSE, included as ARM-LICENSE.txt).
++SHA256: a6a43ab319c62e360d5b8d720756111398a34aefc5277d973f369253944e484a
+--- a/build-support/assemble.py
++++ b/build-support/assemble.py
+@@ -28,7 +28,7 @@
+   print(name,(output/name).stat().st_size,'bytes')
+  save('RPProfessions-1.7.4-runes.jar',entries)
+  for plugin,package in [('ForgeGuard','forgeguard'),('NPCProfessions','npcprofessions')]:
+-  version='1.3.1-runes' if plugin=='NPCProfessions' else '1.2.1-fixed'
++  version='1.4.0-housing' if plugin=='NPCProfessions' else '1.2.1-fixed'
+   items={p.relative_to(classes).as_posix():p.read_bytes() for p in (classes/f'com/drun/{package}').rglob('*.class')}
+   if plugin=='NPCProfessions':
+    with zipfile.ZipFile(ROOT/'.build/deps/sqlite-jdbc.jar') as sqlite:
+--- a/build-support/dependencies.json
++++ b/build-support/dependencies.json
+@@ -158,5 +158,20 @@
+     "file": "sqlite-jdbc.jar",
+     "url": "https://repo.maven.apache.org/maven2/org/xerial/sqlite-jdbc/3.46.1.3/sqlite-jdbc-3.46.1.3.jar",
+     "sha256": "4a4832720a65eaf7f4d6fd7ede52087b994dc5633c076f9e994dc0c8b4b0b4fa"
++  },
++  {
++    "file": "advancedregionmarket-api.jar",
++    "url": "https://github.com/alex9849/advanced-region-market/releases/download/3.5.5/advancedregionmarket-3.5.5.jar",
++    "sha256": "a6a43ab319c62e360d5b8d720756111398a34aefc5277d973f369253944e484a"
++  },
++  {
++    "file": "worldguard-test-api.jar",
++    "url": "https://cdn.modrinth.com/data/DKY9btbd/versions/f9NoeotB/worldguard-bukkit-7.0.13-dist.jar",
++    "sha256": "73b43a46aefc76514b90994532ea18bfd6d92e7bc5dcabbef9049a71778b21b5"
++  },
++  {
++    "file": "worldedit-test-api.jar",
++    "url": "https://cdn.modrinth.com/data/1u6JkXh5/versions/YFnqiUlL/worldedit-bukkit-7.4.6.jar",
++    "sha256": "e0ce67d870ad1fef8a40dd9d7926360caf3bb44722438545d6b20b55f82a0c91"
+   }
+ ]
+--- a/build-support/paper-sources.txt
++++ b/build-support/paper-sources.txt
+@@ -31,3 +31,10 @@
+ NPCProfessions/src/main/java/com/drun/npcprofessions/shop/ShopManager.java
+ RPProfessions-1.7.0/rp-professions-core/src/main/java/com/gilles_m/rp_professions/economy/RuneCurrency.java
+ RPProfessions-1.7.0/rp-professions-core/src/main/java/com/gilles_m/rp_professions/scoreboard/SidebarBalance.java
++NPCProfessions/src/main/java/com/drun/npcprofessions/housing/ArmRentalGateway.java
++NPCProfessions/src/main/java/com/drun/npcprofessions/housing/HousingEntry.java
++NPCProfessions/src/main/java/com/drun/npcprofessions/housing/HousingManager.java
++NPCProfessions/src/main/java/com/drun/npcprofessions/housing/HousingView.java
++NPCProfessions/src/main/java/com/drun/npcprofessions/housing/RentalGateway.java
++NPCProfessions/src/main/java/com/drun/npcprofessions/housing/RentalOffer.java
++NPCProfessions/src/main/java/com/drun/npcprofessions/housing/RentalOnlyGuard.java
+--- a/tests/ArmRentalGatewayTest.java
++++ b/tests/ArmRentalGatewayTest.java
+@@ -0,0 +1,46 @@
++import com.drun.npcprofessions.housing.*;
++import net.alex9849.arm.*;
++import net.alex9849.arm.adapters.WGRegion;
++import net.alex9849.arm.regions.*;
++import org.bukkit.*;
++import org.bukkit.plugin.*;
++import org.bukkit.entity.Player;
++import org.junit.jupiter.api.*;
++import org.mockito.MockedStatic;
++import java.util.*;
++import static org.mockito.Mockito.*;
++import static org.junit.jupiter.api.Assertions.*;
++public class ArmRentalGatewayTest {
++    MockedStatic<Bukkit> bukkit;PluginManager plugins;AdvancedRegionMarket arm;RegionManager regions;RentRegion region;Player player;WGRegion wg;ArmRentalGateway gateway;
++    HousingEntry entry=new HousingEntry("world","house_1","houses","Дом",List.of());UUID uuid=UUID.randomUUID();
++    @BeforeEach void setup(){
++        plugins=mock(PluginManager.class);arm=mock(AdvancedRegionMarket.class);regions=mock(RegionManager.class);region=mock(RentRegion.class);player=mock(Player.class);wg=mock(WGRegion.class);
++        bukkit=mockStatic(Bukkit.class);bukkit.when(Bukkit::getPluginManager).thenReturn(plugins);when(plugins.getPlugin("AdvancedRegionMarket")).thenReturn(arm);when(arm.isEnabled()).thenReturn(true);when(arm.getDescription()).thenReturn(new PluginDescriptionFile("AdvancedRegionMarket","3.5.5","net.alex9849.arm.AdvancedRegionMarket"));when(arm.getRegionManager()).thenReturn(regions);
++        when(regions.getRegionByNameAndWorld("house_1","world")).thenReturn(region);when(region.isBuyable()).thenReturn(true);when(region.getPricePerPeriod()).thenReturn(21d);when(region.getExtendTime()).thenReturn(86400000L);when(region.getMaxExtendTime()).thenReturn(604800000L);when(region.getRegion()).thenReturn(wg);when(player.getUniqueId()).thenReturn(uuid);when(player.hasPermission("arm.member.buy")).thenReturn(true);gateway=new ArmRentalGateway();
++    }
++    @AfterEach void close(){bukkit.close();}
++    @Test void correctWorldAndIdArePassedToArm(){var offer=gateway.quote(entry);assertNotNull(offer);assertEquals(21,offer.price());verify(regions).getRegionByNameAndWorld("house_1","world");}
++    @Test void unavailableArmFailsClosed(){when(arm.isEnabled()).thenReturn(false);assertFalse(gateway.ready());assertNull(gateway.quote(entry));}
++    @Test void unsupportedVersionFailsClosed(){when(arm.getDescription()).thenReturn(new PluginDescriptionFile("AdvancedRegionMarket","9.0","X"));assertFalse(gateway.ready());}
++    @Test void missingRegionIsHidden(){when(regions.getRegionByNameAndWorld("house_1","world")).thenReturn(null);assertNull(gateway.quote(entry));}
++    @Test void permanentSalesAreHidden(){when(regions.getRegionByNameAndWorld("house_1","world")).thenReturn(mock(SellRegion.class));assertNull(gateway.quote(entry));}
++    @Test void automaticContractsAreHidden(){when(regions.getRegionByNameAndWorld("house_1","world")).thenReturn(mock(ContractRegion.class));assertNull(gateway.quote(entry));}
++    @Test void occupiedRegionsAreHidden(){when(region.isSold()).thenReturn(true);assertNull(gateway.quote(entry));}
++    @Test void protectedRegionsAreHidden(){when(region.isProtectionOfContinuance()).thenReturn(true);assertNull(gateway.quote(entry));}
++    @Test void unavailableRegionsAreHidden(){when(region.isBuyable()).thenReturn(false);assertNull(gateway.quote(entry));}
++    @Test void invalidPriceOrPeriodIsHidden(){when(region.getPricePerPeriod()).thenReturn(0.001);assertNull(gateway.quote(entry));when(region.getPricePerPeriod()).thenReturn(21d);when(region.getExtendTime()).thenReturn(0L);assertNull(gateway.quote(entry));}
++    @Test void priceChangeDoesNotCallBuy() throws Exception{var offer=gateway.quote(entry);when(region.getPricePerPeriod()).thenReturn(22d);assertThrows(IllegalStateException.class,()->gateway.rent(player,offer));verify(region,never()).buy(any());}
++    @Test void periodChangeDoesNotCallBuy() throws Exception{var offer=gateway.quote(entry);when(region.getExtendTime()).thenReturn(1000L);assertThrows(IllegalStateException.class,()->gateway.rent(player,offer));verify(region,never()).buy(any());}
++    @Test void occupiedBetweenPreviewAndConfirmDoesNotCallBuy() throws Exception{var offer=gateway.quote(entry);when(region.isSold()).thenReturn(true);assertThrows(IllegalStateException.class,()->gateway.rent(player,offer));verify(region,never()).buy(any());}
++    @Test void permissionIsNotElevated() throws Exception{var offer=gateway.quote(entry);when(player.hasPermission("arm.member.buy")).thenReturn(false);assertThrows(IllegalStateException.class,()->gateway.rent(player,offer));verify(region,never()).buy(any());}
++    @Test void exactlyOneArmBuyNoSeparateEconomyCall() throws Exception{var offer=gateway.quote(entry);doAnswer(a->{when(region.isSold()).thenReturn(true);when(wg.hasOwner(uuid)).thenReturn(true);return null;}).when(region).buy(player);assertTrue(gateway.rent(player,offer));verify(region,times(1)).buy(player);verify(arm,never()).getEcon();}
++    @Test void cancelledArmPurchaseIsNotReportedAsSuccessful() throws Exception{assertFalse(gateway.rent(player,gateway.quote(entry)));verify(region).buy(player);}
++    @Test void armExceptionIsNotRetried() throws Exception{doThrow(new IllegalStateException("ARM error")).when(region).buy(player);assertThrows(IllegalStateException.class,()->gateway.rent(player,gateway.quote(entry)));verify(region,times(1)).buy(player);}
++    @Test void twoPlayersCannotTakeSameStaleOffer() throws Exception {
++        var first=gateway.quote(entry);var second=gateway.quote(entry);
++        doAnswer(a->{when(region.isSold()).thenReturn(true);when(wg.hasOwner(uuid)).thenReturn(true);return null;}).when(region).buy(player);
++        assertTrue(gateway.rent(player,first));
++        Player other=mock(Player.class);when(other.hasPermission("arm.member.buy")).thenReturn(true);
++        assertThrows(IllegalStateException.class,()->gateway.rent(other,second));verify(region,times(1)).buy(any());
++    }
++}
+--- a/tests/HousingConfigTest.java
++++ b/tests/HousingConfigTest.java
+@@ -0,0 +1,39 @@
++import com.drun.npcprofessions.housing.*;
++import com.drun.npcprofessions.NPCProfessionsPlugin;
++import org.bukkit.*;
++import org.bukkit.command.Command;
++import org.bukkit.command.CommandSender;
++import org.bukkit.plugin.*;
++import org.bukkit.scheduler.*;
++import org.junit.jupiter.api.*;
++import org.junit.jupiter.api.io.TempDir;
++import java.nio.file.*;
++import java.util.logging.Logger;
++import static org.mockito.Mockito.*;
++import static org.junit.jupiter.api.Assertions.*;
++public class HousingConfigTest {
++    @TempDir Path dir;NPCProfessionsPlugin plugin;Server server;PluginManager pm;BukkitScheduler scheduler;Path file;
++    @BeforeEach void setup() throws Exception {plugin=mock(NPCProfessionsPlugin.class);server=mock(Server.class);pm=mock(PluginManager.class);scheduler=mock(BukkitScheduler.class);when(plugin.getServer()).thenReturn(server);when(plugin.getDataFolder()).thenReturn(dir.toFile());when(plugin.getLogger()).thenReturn(Logger.getAnonymousLogger());when(server.getPluginManager()).thenReturn(pm);when(server.getScheduler()).thenReturn(scheduler);when(scheduler.runTaskTimer(eq(plugin),any(Runnable.class),anyLong(),anyLong())).thenReturn(mock(BukkitTask.class));file=dir.resolve("housing.yml");Files.writeString(file,"enabled: true\nnpc-uuid: '00000000-0000-0000-0000-000000000001'\nrental-only: true\nregions: []\n");}
++    @Test void noArmDoesNotBreakNpcBindingOrCreateData() throws Exception {byte[] original=Files.readAllBytes(file);var manager=new HousingManager(plugin);assertFalse(manager.ready());assertTrue(manager.handles(java.util.UUID.fromString("00000000-0000-0000-0000-000000000001")));assertArrayEquals(original,Files.readAllBytes(file));verify(plugin,never()).saveResource(anyString(),anyBoolean());manager.close();}
++    @Test void malformedYamlFailsClosedWithoutOverwriting() throws Exception {String invalid="regions: [unterminated\n";Files.writeString(file,invalid);var manager=new HousingManager(plugin);assertFalse(manager.ready());assertFalse(manager.handles(java.util.UUID.fromString("00000000-0000-0000-0000-000000000001")));assertEquals(invalid,Files.readString(file));manager.close();}
++    @Test void duplicateWorldQualifiedIdIsRejected() throws Exception {Files.writeString(file,"enabled: true\nregions:\n- {world: world, region: home, category: houses}\n- {world: WORLD, region: HOME, category: rooms}\n");var manager=new HousingManager(plugin);assertFalse(manager.ready());assertFalse(manager.reload());manager.close();}
++    @Test void brokenCategoryAndNonListFailClosed() throws Exception {for(String contents:new String[]{"regions: {}\n","regions:\n- {world: world, region: home, category: sale}\n"}){Files.writeString(file,contents);var manager=new HousingManager(plugin);assertFalse(manager.reload());assertEquals(contents,Files.readString(file));manager.close();}}
++    @Test void removalOnlyEditsHousingCatalogue() throws Exception {Files.writeString(file,"enabled: true\nrental-only: true\nregions:\n- {world: world, region: home, category: houses, name: Дом}\n");var manager=new HousingManager(plugin);var sender=mock(CommandSender.class);when(sender.hasPermission("rpphousing.admin")).thenReturn(true);assertTrue(manager.onCommand(sender,mock(Command.class),"rpphousing",new String[]{"remove","WORLD","HOME"}));assertTrue(org.bukkit.configuration.file.YamlConfiguration.loadConfiguration(file.toFile()).getMapList("regions").isEmpty());manager.close();}
++    @Test void managerLoadsWithAllArmClassesUnavailable() throws Exception {
++        var source=HousingManager.class.getProtectionDomain().getCodeSource().getLocation();
++        try(var loader=new java.net.URLClassLoader(new java.net.URL[]{source},HousingManager.class.getClassLoader()) {
++            @Override protected Class<?> loadClass(String name,boolean resolve) throws ClassNotFoundException {
++                if(name.startsWith("net.alex9849.arm."))throw new ClassNotFoundException("ARM intentionally absent");
++                if(name.startsWith("com.drun.npcprofessions.housing.")) {
++                    Class<?> type=findLoadedClass(name);if(type==null)type=findClass(name);if(resolve)resolveClass(type);return type;
++                }
++                return super.loadClass(name,resolve);
++            }
++        }) {
++            var type=loader.loadClass("com.drun.npcprofessions.housing.HousingManager");
++            Object manager=type.getConstructor(NPCProfessionsPlugin.class).newInstance(plugin);
++            assertEquals(false,type.getMethod("ready").invoke(manager));
++            ((AutoCloseable)manager).close();
++        }
++    }
++}
+--- a/tests/HousingGuiGuardTest.java
++++ b/tests/HousingGuiGuardTest.java
+@@ -0,0 +1,42 @@
++import com.drun.npcprofessions.housing.*;
++import com.drun.npcprofessions.NPCProfessionsPlugin;
++import org.bukkit.*;
++import org.bukkit.entity.Player;
++import org.bukkit.inventory.*;
++import org.bukkit.event.inventory.*;
++import org.bukkit.scheduler.*;
++import org.junit.jupiter.api.*;
++import org.mockito.MockedStatic;
++import java.util.*;
++import static org.mockito.Mockito.*;
++import static org.junit.jupiter.api.Assertions.*;
++public class HousingGuiGuardTest {
++    MockedStatic<Bukkit> bukkit;Inventory inventory;HousingView view;HousingManager manager;Player player;InventoryClickEvent event;InventoryView iv;
++    NPCProfessionsPlugin plugin;Server server;BukkitScheduler scheduler;RentalGateway gateway;List<Runnable> tasks;
++    UUID uuid=UUID.randomUUID();HousingEntry entry=new HousingEntry("world","room_1","rooms","Комната",List.of());RentalOffer offer=new RentalOffer(entry,21,86400000,604800000,new Object());
++    void field(String name,Object value) throws Exception {var f=HousingManager.class.getDeclaredField(name);f.setAccessible(true);f.set(manager,value);}
++    @BeforeEach void setup() throws Exception {
++        bukkit=mockStatic(Bukkit.class);inventory=mock(Inventory.class);bukkit.when(()->Bukkit.createInventory(any(InventoryHolder.class),eq(27),anyString())).thenReturn(inventory);
++        view=new HousingView(uuid,7,HousingView.Mode.CONFIRM,"rooms",0,offer,"Аренда");when(inventory.getHolder()).thenReturn(view);
++        manager=mock(HousingManager.class,CALLS_REAL_METHODS);player=mock(Player.class);when(player.getUniqueId()).thenReturn(uuid);when(player.isOnline()).thenReturn(true);when(player.hasPermission("rpphousing.use")).thenReturn(true);
++        iv=mock(InventoryView.class);when(iv.getTopInventory()).thenReturn(inventory);when(player.getOpenInventory()).thenReturn(iv);event=mock(InventoryClickEvent.class);when(event.getView()).thenReturn(iv);when(event.getWhoClicked()).thenReturn(player);when(event.getClickedInventory()).thenReturn(inventory);when(event.getRawSlot()).thenReturn(11);when(event.getClick()).thenReturn(ClickType.LEFT);
++        plugin=mock(NPCProfessionsPlugin.class);server=mock(Server.class);scheduler=mock(BukkitScheduler.class);when(plugin.getServer()).thenReturn(server);when(server.getScheduler()).thenReturn(scheduler);tasks=new ArrayList<>();when(scheduler.runTask(eq(plugin),any(Runnable.class))).thenAnswer(a->{tasks.add(a.getArgument(1));return mock(BukkitTask.class);});
++        gateway=mock(RentalGateway.class);when(gateway.ready()).thenReturn(true);when(gateway.quote(entry)).thenReturn(offer);when(gateway.rent(player,offer)).thenReturn(true);
++        field("plugin",plugin);field("epoch",7L);field("enabled",true);field("gateway",gateway);field("entries",List.of(entry));field("expected",new HashMap<UUID,RentalOffer>());
++    }
++    @AfterEach void close(){bukkit.close();}
++    @Test void blocksEveryNonLeftClick(){for(var type:new ClickType[]{ClickType.SHIFT_LEFT,ClickType.SHIFT_RIGHT,ClickType.NUMBER_KEY,ClickType.SWAP_OFFHAND,ClickType.DOUBLE_CLICK,ClickType.DROP,ClickType.CONTROL_DROP,ClickType.RIGHT,ClickType.MIDDLE}){when(event.getClick()).thenReturn(type);manager.click(event);}assertTrue(tasks.isEmpty());verify(event,atLeastOnce()).setCancelled(true);}
++    @Test void blocksBottomInventoryTransfers(){when(event.getClickedInventory()).thenReturn(mock(Inventory.class));manager.click(event);assertTrue(tasks.isEmpty());verify(event).setCancelled(true);}
++    @Test void blocksForeignViewer(){when(player.getUniqueId()).thenReturn(UUID.randomUUID());manager.click(event);assertTrue(tasks.isEmpty());verify(event,never()).getClick();}
++    @Test void honorsEarlierCancellation(){when(event.isCancelled()).thenReturn(true);manager.click(event);assertTrue(tasks.isEmpty());}
++    @Test void blocksDrag(){var drag=mock(InventoryDragEvent.class);when(drag.getView()).thenReturn(iv);manager.drag(drag);verify(drag).setCancelled(true);}
++    @Test void noTransactionDuringInventoryEvent() throws Exception {manager.click(event);verify(gateway,never()).rent(any(),any());assertEquals(1,tasks.size());}
++    @Test void repeatedConfirmClickSchedulesOnlyOnce() throws Exception {manager.click(event);manager.click(event);assertEquals(1,tasks.size());tasks.getFirst().run();verify(gateway,times(1)).rent(player,offer);}
++    @Test void closedWindowCancelsPendingConfirm() throws Exception {manager.click(event);when(iv.getTopInventory()).thenReturn(mock(Inventory.class));tasks.getFirst().run();verify(gateway,never()).rent(any(),any());}
++    @Test void logoutCancelsPendingConfirm() throws Exception {manager.click(event);when(player.isOnline()).thenReturn(false);tasks.getFirst().run();verify(gateway,never()).rent(any(),any());}
++    @Test void reloadCancelsPendingConfirm() throws Exception {manager.click(event);field("epoch",8L);tasks.getFirst().run();verify(gateway,never()).rent(any(),any());}
++    @Test void occupiedOrChangedOfferCancelsConfirm() throws Exception {manager.click(event);when(gateway.quote(entry)).thenReturn(null);tasks.getFirst().run();verify(gateway,never()).rent(any(),any());}
++    @Test void revokedPermissionCancelsConfirm() throws Exception {manager.click(event);when(player.hasPermission("rpphousing.use")).thenReturn(false);tasks.getFirst().run();verify(gateway,never()).rent(any(),any());}
++    @Test void expiredQuoteCancelsConfirm() throws Exception {var f=HousingView.class.getDeclaredField("expires");f.setAccessible(true);f.setLong(view,0L);manager.click(event);tasks.getFirst().run();verify(gateway,never()).rent(any(),any());}
++    @Test void unusedSlotsDoNotConsumeView(){when(event.getRawSlot()).thenReturn(0);manager.click(event);assertFalse(view.consumed);assertTrue(tasks.isEmpty());}
++}
+--- a/tests/HousingOfferTest.java
++++ b/tests/HousingOfferTest.java
+@@ -0,0 +1,18 @@
++import com.drun.npcprofessions.housing.*;
++import org.junit.jupiter.api.*;
++import java.util.*;
++import static org.junit.jupiter.api.Assertions.*;
++public class HousingOfferTest {
++    HousingEntry entry=new HousingEntry("world","house_1","houses","Дом",List.of("Адрес"));Object identity=new Object();
++    RentalOffer offer(double price,long time,long max){return new RentalOffer(entry,price,time,max,identity);}
++    @Test void sameTermsRequireIdentityAndEveryTerm(){var a=offer(20,1000,2000);assertTrue(a.sameTerms(offer(20,1000,2000)));assertFalse(a.sameTerms(offer(21,1000,2000)));assertFalse(a.sameTerms(offer(20,2000,2000)));assertFalse(a.sameTerms(offer(20,1000,3000)));assertFalse(a.sameTerms(new RentalOffer(entry,20,1000,2000,new Object())));assertFalse(a.sameTerms(null));}
++    @Test void changingCategoryOrNameRequiresNewConfirmation(){var a=offer(20,1000,2000);assertFalse(a.sameTerms(new RentalOffer(new HousingEntry("world","house_1","rooms","Дом",List.of("Адрес")),20,1000,2000,identity)));}
++    @Test void invalidPricesCannotBeShownOrCharged(){for(double price:new double[]{-1,Double.NaN,Double.POSITIVE_INFINITY,0.001})assertThrows(IllegalArgumentException.class,()->offer(price,1000,2000));}
++    @Test void centsAndFreeRentAreAccepted(){assertEquals(1.25,offer(1.25,1000,2000).price());assertEquals(0,offer(0,1000,2000).price());}
++    @Test void invalidDurationRejected(){assertThrows(IllegalArgumentException.class,()->offer(1,0,2000));assertThrows(IllegalArgumentException.class,()->offer(1,2000,1000));}
++    @Test void durationUnitsAreClear(){assertEquals("7 д.",RentalOffer.duration(604800000));assertEquals("1 д. 2 ч. 3 мин. 4 сек.",RentalOffer.duration(93784000));assertEquals("—",RentalOffer.duration(0));}
++    @Test void categoriesAreRestricted(){assertThrows(IllegalArgumentException.class,()->new HousingEntry("world","house_1","sale","X",List.of()));}
++    @Test void entryKeyIsWorldQualifiedAndCaseInsensitive(){assertEquals("world/house_1",new HousingEntry("WORLD","HOUSE_1","rooms","X",List.of()).key());assertNotEquals(entry.key(),new HousingEntry("other","house_1","houses","Дом",List.of()).key());}
++    @Test void descriptionsCannotMutateDisplayedTerms(){var mutable=new ArrayList<>(List.of("A"));var e=new HousingEntry("world","h","rooms","",mutable);mutable.add("B");assertEquals(List.of("A"),e.description());assertEquals("h",e.name());}
++    @Test void commandInjectionInIdsRejected(){for(String id:List.of("home; op a","home\nother","","home rent"))assertThrows(IllegalArgumentException.class,()->new HousingEntry("world",id,"houses","X",List.of()));}
++}
+--- a/tests/RentalOnlyGuardTest.java
++++ b/tests/RentalOnlyGuardTest.java
+@@ -0,0 +1,18 @@
++import com.drun.npcprofessions.housing.*;
++import net.alex9849.arm.regions.*;
++import net.alex9849.arm.events.PreBuyEvent;
++import org.bukkit.entity.Player;
++import org.junit.jupiter.api.*;
++import java.util.*;
++import static org.mockito.Mockito.*;
++import static org.junit.jupiter.api.Assertions.*;
++public class RentalOnlyGuardTest {
++    HousingManager manager=mock(HousingManager.class);Player player=mock(Player.class);RentalOnlyGuard guard=new RentalOnlyGuard(manager);
++    @BeforeEach void setup(){when(manager.rentalOnly()).thenReturn(true);when(player.getUniqueId()).thenReturn(UUID.randomUUID());}
++    @Test void blocksSaleEvenOutsideNpc(){var event=new PreBuyEvent(mock(SellRegion.class),player,true);guard.preBuy(event);assertTrue(event.isCancelled());}
++    @Test void blocksAutoDebitContract(){var event=new PreBuyEvent(mock(ContractRegion.class),player,true);guard.preBuy(event);assertTrue(event.isCancelled());}
++    @Test void letsArmCheckNormalRent(){var event=new PreBuyEvent(mock(RentRegion.class),player,true);guard.preBuy(event);assertFalse(event.isCancelled());}
++    @Test void doesNotOverrideLimitsOrNoMoneyTransfer(){var event=new PreBuyEvent(mock(RentRegion.class),player,false);guard.preBuy(event);assertFalse(event.isPlayerInLimit());assertFalse(event.isNoMoneyTransfer());}
++    @Test void inactivePolicyDoesNotChangeExternalArm(){when(manager.rentalOnly()).thenReturn(false);var event=new PreBuyEvent(mock(SellRegion.class),player,true);guard.preBuy(event);assertFalse(event.isCancelled());}
++    @Test void changedQuoteDuringPreBuyIsCancelled(){var region=mock(RentRegion.class);var entry=new HousingEntry("world","home","houses","Дом",List.of());var offer=new RentalOffer(entry,20,1000,2000,region);when(manager.expected(player.getUniqueId())).thenReturn(offer);when(manager.quote(entry)).thenReturn(new RentalOffer(entry,21,1000,2000,region));var event=new PreBuyEvent(region,player,true);guard.preBuy(event);assertTrue(event.isCancelled());}
++}
+--- a/tests/test_configs.py
++++ b/tests/test_configs.py
+@@ -53,4 +53,8 @@
+  def test_sidebar_takes_sidebar_as_requested(self):self.assertIs(self.docs['scoreboard.yml']['respect-other-scoreboards'],False)
+  def test_balance_enabled_in_defaults(self):self.assertIs(self.docs['scoreboard.yml']['show-balance'],True)
+  def test_core_declares_optional_vault(self):self.assertIn('Vault',yaml.safe_load((ROOT/'RPProfessions-1.7.0/rp-professions-dist/src/main/resources/plugin.yml').read_text())['softdepend'])
++ def test_housing_defaults_are_rental_only_and_do_not_import_regions(self):
++  cfg=yaml.safe_load((ROOT/'NPCProfessions/src/main/resources/housing.yml').read_text());self.assertIs(cfg['enabled'],True);self.assertIs(cfg['rental-only'],True);self.assertEqual(cfg['regions'],[]);self.assertEqual(cfg['npc-uuid'],'');self.assertEqual(set(cfg['categories']),{'houses','rooms'})
++ def test_housing_optional_arm_and_admin_command(self):
++  cfg=yaml.safe_load((ROOT/'NPCProfessions/src/main/resources/plugin.yml').read_text());self.assertIn('AdvancedRegionMarket',cfg['softdepend']);self.assertEqual(cfg['commands']['rpphousing']['permission'],'rpphousing.admin');self.assertEqual(cfg['permissions']['rpphousing.admin']['default'],'op');self.assertEqual(cfg['permissions']['rpphousing.use']['default'],True)
+ if __name__=='__main__': unittest.main(verbosity=2)
